@@ -1,0 +1,10 @@
+# Exported data and logs: they hold customer data
+JSON/
+OUTPUTS/
+
+# SQL export of the ThreatQ database (Docker procedure of the README)
+*.sql
+*.sql.gz
+
+# macOS system files
+.DS_Store
