@@ -2,12 +2,18 @@
 # Ingests the ThreatQ attachments into OpenCTI, from JSON/<FILE_PREFIX>_files.jsonl (TQtoJSON_Objects.py).
 # For each line: the file is read from FILES_DIR, checked (size, hash), then attached to a new report
 # (1 report per file, under its original name).
-# DRY_RUN = True: files checked and reports built, nothing sent. Deterministic IDs: a rerun creates no duplicate.
-# Resume after a crash: START_LINE = last "Line N" displayed.
+# Mode: DRY_RUN in config.py (True as delivered = dry run: files checked and reports built, nothing sent).
+# --import / --dry-run override it for one run.
+# Deterministic IDs: a rerun creates no duplicate.
+# Resume a run that stopped before the end: --start-line N, N = last "Line N" displayed.
+# Settings (OpenCTI, prefix, folders): config.py. Run options: on the command line (--help).
+# Output lines: HH:MM:SS  [INFO|WARNING|ERROR|STOP]  message.
 #
-# Run: python3 JSONtoOCTI_Files.py (output also written to OUTPUTS/)
+# Run: python3 JSONtoOCTI_Files.py [--dry-run | --import] [--start-line N] [--no-check-size] [--no-check-hash]
+#      (output also written to OUTPUTS/)
 # Requirements: pip install "pycti==<exact instance version>" stix2 python-dateutil
 
+import argparse
 import hashlib
 import json
 import logging
@@ -15,37 +21,88 @@ import os
 import sys
 import time
 from collections import Counter
-from datetime import timezone
+from datetime import datetime, timezone
+from functools import partial
 from urllib.parse import urlparse
 
-import stix2
-from dateutil.parser import parse
-from pycti import Identity, OpenCTIApiClient, OpenCTIConnector, Report
 
-# Mode: True = files checked and reports built, nothing sent. False = import
-DRY_RUN = True
+def log(msg):
+    """One output line: time, then the label ([INFO], [WARNING], [ERROR] or [STOP]) given in msg."""
+    print(time.strftime("%H:%M:%S") + "  " + msg, flush=True)
 
-# OpenCTI connection (same values in the 3 JSONtoOCTI_*.py scripts)
-# author_name: organization name, used as
-#   - author (created_by) of the reports created for the files
-#   - name of the connector in OpenCTI: "<author_name> ThreatQ Import"
-# Same value in the 3 JSONtoOCTI_*.py scripts: all the imported objects share one author and one connector
-author_name = "CHANGEME"
-url = "CHANGEME"
-token = "CHANGEME"           # API token of a dedicated user
-connector_id = "CHANGEME"    # unique UUID: python3 -c "import uuid; print(uuid.uuid4())"
 
-# Files and folders (run from the project folder)
-FILE_PREFIX = "CHANGEME"     # same value in all the scripts
-JSON_DIR = "JSON"            # JSON Lines files
-OUTPUT_DIR = "OUTPUTS"       # log of each run, created if missing
-LOG_TO_FILE = True           # False: no log file
+def stop(msg):
+    """Logs a [STOP] line and ends the script (exit code 1)."""
+    log("[STOP] " + msg)
+    sys.exit(1)
+
+
+def progress(done, remaining, started, unit="lines"):
+    """Rate and estimated time left, e.g. " (850 lines/s, ~45 min left)". Empty during the first second."""
+    elapsed = time.time() - started
+    if done <= 0 or elapsed < 1:
+        return ""
+    rate = done / elapsed
+    left = int(max(remaining, 0) / rate)
+    if left >= 3600:
+        eta = f"{left // 3600} h {left % 3600 // 60:02d} min"
+    elif left >= 60:
+        eta = f"{left // 60} min"
+    else:
+        eta = f"{left} s"
+    return f" ({rate:.1f} {unit}/s, ~{eta} left)" if rate < 10 else f" ({rate:.0f} {unit}/s, ~{eta} left)"
+
+
+# Run options (python3 JSONtoOCTI_Files.py --help), read first: --help needs neither config.py nor pycti
+parser = argparse.ArgumentParser(description="Ingests the ThreatQ attachments into OpenCTI.")
+mode_group = parser.add_mutually_exclusive_group()
+mode_group.add_argument("--dry-run", dest="dry_run", action="store_true",
+                        help="dry run for this run: check the files and build the reports, send nothing. "
+                             "The mode is normally set by DRY_RUN in config.py (True as delivered): this option "
+                             "overrides it")
+mode_group.add_argument("--import", dest="dry_run", action="store_false",
+                        help="real import into OpenCTI for this run. The mode is normally set by DRY_RUN in "
+                             "config.py (True as delivered): this option overrides it")
+parser.set_defaults(dry_run=None)   # neither option: DRY_RUN of config.py
+parser.add_argument("--start-line", type=int, default=0, metavar="N",
+                    help="resume a run that stopped before the end: N = last 'Line N' displayed. Default 0")
+parser.add_argument("--no-check-size", action="store_true", help="do not check the size of the files")
+parser.add_argument("--no-check-hash", action="store_true", help="do not check the hash of the files")
+args = parser.parse_args()
+
+# Settings shared by all the scripts: config.py, in the scripts folder
+# No __pycache__ folder: config.py is not compiled to disk (the compiled copy would hold its secrets)
+sys.dont_write_bytecode = True
+try:
+    import config  # noqa: E402
+except ImportError:
+    stop("config.py not found: put it in the scripts folder, then fill it in (see the README)")
+
+import stix2  # noqa: E402
+from dateutil.parser import parse  # noqa: E402
+from pycti import Identity, OpenCTIApiClient, OpenCTIConnector, Report  # noqa: E402
+
+DRY_RUN = config.DRY_RUN if args.dry_run is None else args.dry_run
+START_LINE = args.start_line
+CHECK_SIZE = config.CHECK_SIZE and not args.no_check_size   # size of the file = "file_size" column
+CHECK_HASH = config.CHECK_HASH and not args.no_check_hash   # hash of the file = "hash" column (MD5, SHA-1 or SHA-256)
+
+# OpenCTI connection (config.py)
+# author_name: author (created_by) of the reports created for the files, and connector name "<author_name> ThreatQ Import"
+author_name = config.AUTHOR_NAME
+url = config.OPENCTI_URL
+token = config.OPENCTI_TOKEN
+connector_id = config.CONNECTOR_ID
+SSL_VERIFY = getattr(config, "OPENCTI_SSL_VERIFY", True)   # False: certificate of OpenCTI not checked
+
+# Files and folders (config.py, run from the project folder)
+FILE_PREFIX = config.FILE_PREFIX
+JSON_DIR = config.JSON_DIR
+OUTPUT_DIR = config.OUTPUT_DIR
+LOG_TO_FILE = config.LOG_TO_FILE
 FILES_JSONL = os.path.join(JSON_DIR, FILE_PREFIX + "_files.jsonl")
 # Full path of the copy of the ThreatQ attachment storage, prefixed to the "path" column of each file
-# e.g. "/var/log/threatq" -> /var/log/threatq/5/c/62c3ce0f08db7de4f2441cc67b68b1
-FILES_DIR = "CHANGEME"
-
-START_LINE = 0               # resume after a crash: last "Line N" displayed
+FILES_DIR = config.FILES_DIR
 
 REPORT_NAME_FIELD = "title" # report name: "title" or "name" (file name), the other one if empty
 NO_TRIGGER_IMPORT = True    # True: the file is only stored on the report
@@ -56,8 +113,6 @@ TLP_OVERRIDE = {}           # {tq_id: "AMBER"}: manual TLP of a file, wins over 
 CONTENT_TYPES = {1: "application/pdf"}
 DEFAULT_MIME = "application/octet-stream"
 
-CHECK_SIZE = True         # size of the file = "file_size" column
-CHECK_HASH = True         # hash of the file = "hash" column (MD5, SHA-1 or SHA-256)
 HASH_ALGOS = {32: "md5", 40: "sha1", 64: "sha256"}
 
 WAIT_REPORT = 300          # max seconds waiting for the report before attaching the file
@@ -107,11 +162,6 @@ TLP_NAMES = {stix2.TLP_WHITE.id: "CLEAR", stix2.TLP_GREEN.id: "GREEN",
              stix2.TLP_AMBER.id: "AMBER", TLP_AMBER_STRICT.id: "AMBER+STRICT",
              stix2.TLP_RED.id: "RED"}
 
-# Utilities
-def log(msg):
-    print(time.strftime("%H:%M:%S") + "  " + msg, flush=True)
-
-
 # Copy of the terminal output (stdout and stderr) in <OUTPUT_DIR>/<script name>_<YYYYMMDD_HHMMSS>.log
 class Tee:
     """Writes to the log file, then to the terminal."""
@@ -149,7 +199,7 @@ def start_log_file():
 
 LOG_FILE = start_log_file() if LOG_TO_FILE else None
 if LOG_FILE:
-    log("Log file: " + LOG_FILE)
+    log("[INFO] Log file: " + LOG_FILE)
 
 stats = Counter()   # counters displayed in the final summary
 sent_by_type = Counter()   # objects sent, by type
@@ -161,8 +211,13 @@ AUTHOR = stix2.Identity(
 )
 
 def to_utc(value):
-    """ThreatQ date -> UTC datetime without time zone."""
-    d = parse(str(value))
+    """ThreatQ date -> UTC datetime without time zone. ISO dates (written by the extraction) are read by
+    fromisoformat, fast. Other formats: dateutil, slower."""
+    s = str(value)
+    try:
+        d = datetime.fromisoformat(s)
+    except ValueError:
+        d = parse(s)
     if d.tzinfo is not None:
         d = d.astimezone(timezone.utc).replace(tzinfo=None)
     return d
@@ -292,17 +347,28 @@ def build_report(row, marking):
 
 # 0. Configuration checks
 if not os.path.exists(FILES_JSONL):
-    sys.exit(f"[STOP] {FILES_JSONL} not found: run TQtoJSON_Objects.py")
+    stop(f"{FILES_JSONL} not found: run TQtoJSON_Objects.py")
 if not os.path.isdir(FILES_DIR):
-    sys.exit(f"[STOP] FILES_DIR not found: {FILES_DIR} (folder holding the copy of the ThreatQ file storage)")
-log("[INFO] Mode " + ("DRY_RUN (nothing sent)" if DRY_RUN else "IMPORT") + f", files read from {FILES_DIR}")
+    stop(f"FILES_DIR not found: {FILES_DIR} (folder holding the copy of the ThreatQ file storage, "
+         "set FILES_DIR in config.py)")
+log("[INFO] Mode " + ("DRY_RUN (nothing sent)" if DRY_RUN else "IMPORT") + f", files read from {FILES_DIR}"
+    + ("" if CHECK_SIZE else ", size NOT checked") + ("" if CHECK_HASH else ", hash NOT checked"))
 
 # 1. Connection to OpenCTI and connector registration (not in DRY_RUN)
+def connect():
+    """OpenCTI client. OPENCTI_SSL_VERIFY = False: one warning here instead of one per request."""
+    if not SSL_VERIFY:
+        import urllib3
+        urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+        log("[WARNING] OPENCTI_SSL_VERIFY = False in config.py: the certificate of OpenCTI is not checked")
+    return OpenCTIApiClient(url=url, token=token, ssl_verify=SSL_VERIFY)
+
+
 client = None
 if not DRY_RUN:
-    client = OpenCTIApiClient(url=url, token=token, ssl_verify=True)
+    client = connect()
     if not hasattr(client, "send_bundle_to_api") or not hasattr(client.stix_domain_object, "add_file"):
-        sys.exit("[FATAL] This pycti version lacks send_bundle_to_api or add_file: install the exact instance version.")
+        stop("This pycti version lacks send_bundle_to_api or add_file: install the exact instance version.")
     connector = OpenCTIConnector(
         connector_id=connector_id,
         connector_name=author_name + " ThreatQ Import",
@@ -325,11 +391,11 @@ def with_retry(action, fn):
             if attempt == MAX_RETRIES:
                 raise RuntimeError(
                     f"{action} failed after {MAX_RETRIES} attempts. "
-                    "Resume with START_LINE = last 'Line N' displayed."
+                    "Resume with --start-line N, N = last 'Line N' displayed."
                 ) from e
             wait = min(RETRY_WAIT * attempt, 300)
             msg = " ".join(str(e).split())[:120]
-            log(f"[WARN] {action} failed (attempt {attempt}/{MAX_RETRIES}): {msg} -> new attempt in {wait} s")
+            log(f"[WARNING] {action} failed (attempt {attempt}/{MAX_RETRIES}): {msg} -> retrying in {wait} s")
             time.sleep(wait)
 
 def wait_for_report(standard_id):
@@ -344,7 +410,7 @@ def wait_for_report(standard_id):
             return found["id"]
         if time.time() > deadline:
             raise RuntimeError(f"report {standard_id} still not created after {WAIT_REPORT} s "
-                               "(check the worker logs and the connector queue, then resume with START_LINE)")
+                               "(check the worker logs and the connector queue, then resume with --start-line)")
         time.sleep(5)
 
 # 2. Main loop: 1 line = 1 file = 1 report
@@ -353,6 +419,7 @@ with open(FILES_JSONL, "rb") as fb:
 log(f"[INFO] {total_lines} lines in {FILES_JSONL}, starting at line {START_LINE}")
 
 done = missing = rejected = errors = 0
+started = time.time()
 with open(FILES_JSONL, "r", encoding="utf-8") as f:
     for line_no, line in enumerate(f):
         if line_no < START_LINE:
@@ -360,7 +427,8 @@ with open(FILES_JSONL, "r", encoding="utf-8") as f:
         line = line.strip()
         if not line:
             continue
-        log(f"[INFO] Line {line_no} / {total_lines}")
+        log(f"[INFO] Line {line_no} / {total_lines}"
+            + progress(line_no - START_LINE, total_lines - line_no, started, "files"))
         try:
             row = json.loads(line)
             p = file_path(row)
@@ -385,11 +453,12 @@ with open(FILES_JSONL, "r", encoding="utf-8") as f:
                 done += 1
                 continue
             bundle = stix2.Bundle(objects=[AUTHOR, report], allow_custom=True).serialize()
-            with_retry("Report upload", lambda: client.send_bundle_to_api(connector_id=connector_id, bundle=bundle))
+            with_retry("Report upload", partial(client.send_bundle_to_api, connector_id=connector_id, bundle=bundle))
             sent_by_type["report"] += 1
             sent_by_type[f"identity (author {author_name})"] += 1
             internal_id = wait_for_report(report.id)
-            with_retry("File upload", lambda: client.stix_domain_object.add_file(
+            with_retry("File upload", partial(
+                client.stix_domain_object.add_file,
                 id=internal_id,
                 file_name=file_name,
                 data=data,
@@ -414,4 +483,4 @@ if sent_by_type:
     for k, v in sent_by_type.most_common():
         log(f"[INFO]   {v:>9}  {k}")
 for k in sorted(stats):
-    log(f"[INFO] {k} : {stats[k]}")
+    log(f"[INFO] {k}: {stats[k]}")

@@ -13,14 +13,23 @@
 # Attachments (<FILE_PREFIX>_files.jsonl) are handled by JSONtoOCTI_Files.py. A missing file is skipped with a warning.
 # Each ThreatQ link is read on one side only (reports, incidents, malwares). Deterministic IDs, same as
 # JSONtoOCTI_Indicators.py: a rerun creates no duplicate.
-# DRY_RUN = True: objects built, nothing sent (the attack pattern check still reads OpenCTI).
-# AP_CHECK: before sending, each attack pattern is looked up in OpenCTI by its MITRE ID. Results in the log and in
-# OUTPUTS/<FILE_PREFIX>_attack_patterns_octi_check_<YYYYMMDD_HHMMSS>.csv. Run it before the first import.
-# Resume after a crash: ONLY = [current type and the following ones], START_LINE = second-to-last "Line N" displayed.
+# Mode: DRY_RUN in config.py (True as delivered = dry run: objects built, nothing sent, the attack pattern check still
+# reads OpenCTI). --import / --dry-run override it for one run.
+# --with-expired (step 8): the indicator files are read only to find the IDs of the indicators linked to the reports.
+# No indicator is sent by this script, only the reports with their full list of linked objects.
+# Attack pattern check (--no-ap-check to skip it): before sending, each attack pattern is looked up in OpenCTI by its
+# MITRE ID. Results in the log and in OUTPUTS/<FILE_PREFIX>_attack_patterns_octi_check_<YYYYMMDD_HHMMSS>.csv.
+# Run it before the first import.
+# Resume a run that stopped before the end: --only <current type> <following types> --start-line N,
+# N = second-to-last "Line N" displayed.
+# Settings (OpenCTI, prefix, folders): config.py. Run options: on the command line (--help).
+# Output lines: HH:MM:SS  [INFO|WARNING|ERROR|STOP]  message.
 #
-# Run: python3 JSONtoOCTI_Objects.py (output also written to OUTPUTS/)
+# Run: python3 JSONtoOCTI_Objects.py [--dry-run | --import] [--only TYPE ...] [--start-line N] [--test-limit N]
+#      [--with-expired] [--batch-size N] [--no-ap-check] (output also written to OUTPUTS/)
 # Requirements: pip install "pycti==<exact instance version>" stix2 python-dateutil
 
+import argparse
 import csv
 import json
 import logging
@@ -29,13 +38,80 @@ import re
 import sys
 import time
 from collections import Counter
-from datetime import timezone
+from datetime import datetime, timezone
 from random import shuffle
 from urllib.parse import urlparse
 
-import stix2
-from dateutil.parser import parse
-from pycti import (
+
+def log(msg):
+    """One output line: time, then the label ([INFO], [WARNING], [ERROR] or [STOP]) given in msg."""
+    print(time.strftime("%H:%M:%S") + "  " + msg, flush=True)
+
+
+def stop(msg):
+    """Logs a [STOP] line and ends the script (exit code 1)."""
+    log("[STOP] " + msg)
+    sys.exit(1)
+
+
+def progress(done, remaining, started, unit="lines"):
+    """Rate and estimated time left, e.g. " (850 lines/s, ~45 min left)". Empty during the first second."""
+    elapsed = time.time() - started
+    if done <= 0 or elapsed < 1:
+        return ""
+    rate = done / elapsed
+    left = int(max(remaining, 0) / rate)
+    if left >= 3600:
+        eta = f"{left // 3600} h {left % 3600 // 60:02d} min"
+    elif left >= 60:
+        eta = f"{left // 60} min"
+    else:
+        eta = f"{left} s"
+    return f" ({rate:.1f} {unit}/s, ~{eta} left)" if rate < 10 else f" ({rate:.0f} {unit}/s, ~{eta} left)"
+
+
+# Run options (python3 JSONtoOCTI_Objects.py --help), read first: --help needs neither config.py nor pycti
+parser = argparse.ArgumentParser(description="Ingests the ThreatQ objects other than indicators into OpenCTI.")
+mode_group = parser.add_mutually_exclusive_group()
+mode_group.add_argument("--dry-run", dest="dry_run", action="store_true",
+                        help="dry run for this run: build the objects and display the summary, send nothing "
+                             "(the attack pattern check still reads OpenCTI). The mode is normally set by DRY_RUN "
+                             "in config.py (True as delivered): this option overrides it")
+mode_group.add_argument("--import", dest="dry_run", action="store_false",
+                        help="real import into OpenCTI for this run. The mode is normally set by DRY_RUN in "
+                             "config.py (True as delivered): this option overrides it")
+parser.set_defaults(dry_run=None)   # neither option: DRY_RUN of config.py
+parser.add_argument("--only", nargs="+", default=[], metavar="TYPE",
+                    help="process these types only (resume, rerun of one type): organizations intrusion_sets "
+                         "attack_patterns malwares yara incidents vulnerabilities reports. Default: all")
+parser.add_argument("--start-line", type=int, default=0, metavar="N",
+                    help="resume a run that stopped before the end: N = second-to-last 'Line N' displayed, "
+                         "applies to the first type "
+                         "processed. Default 0")
+parser.add_argument("--test-limit", type=int, default=0, metavar="N",
+                    help="first N lines of each type only (test). Default 0 = everything")
+parser.add_argument("--with-expired", action="store_true",
+                    help="link the reports to the expired indicators too: reads both indicator files "
+                         "(<FILE_PREFIX>_indicators.jsonl and _indicators_expired.jsonl) to find their IDs, sends "
+                         "only the reports, never an indicator (step 8: --import --only reports --with-expired)")
+parser.add_argument("--batch-size", type=int, default=None, metavar="N",
+                    help="distinct STIX objects per bundle (author and report linked objects counted in). "
+                         "Default: BATCH_SIZE of config.py")
+parser.add_argument("--no-ap-check", action="store_true",
+                    help="skip the attack pattern check (read-only lookup in OpenCTI)")
+args = parser.parse_args()
+
+# Settings shared by all the scripts: config.py, in the scripts folder
+# No __pycache__ folder: config.py is not compiled to disk (the compiled copy would hold its secrets)
+sys.dont_write_bytecode = True
+try:
+    import config  # noqa: E402
+except ImportError:
+    stop("config.py not found: put it in the scripts folder, then fill it in (see the README)")
+
+import stix2  # noqa: E402
+from dateutil.parser import parse  # noqa: E402
+from pycti import (  # noqa: E402
     AttackPattern,
     Identity,
     Incident,
@@ -50,35 +126,37 @@ from pycti import (
 )
 
 try:  # same test as JSONtoOCTI_Indicators.py: without this observable, User-agents are not imported there
-    from pycti import CustomObservableUserAgent
+    from pycti import CustomObservableUserAgent  # noqa: E402
 except ImportError:
     CustomObservableUserAgent = None
 
-# Mode: True = objects built and summary displayed, nothing sent. False = import
-DRY_RUN = True
+DRY_RUN = config.DRY_RUN if args.dry_run is None else args.dry_run
+ONLY = args.only                  # [] = all ORDER types, otherwise only these (resume, rerun of one type)
+START_LINE = args.start_line      # applies to the first type processed
+TEST_LIMIT = args.test_limit      # 0 = everything, x = first x lines of each type (test)
+BATCH_SIZE = args.batch_size or config.BATCH_SIZE   # distinct STIX objects per bundle (author, linked objects in)
+AP_CHECK = not args.no_ap_check   # attack pattern check (read-only, also in dry run: OpenCTI URL and token needed)
 
-# OpenCTI connection (same values in the 3 JSONtoOCTI_*.py scripts)
-# author_name: organization name, used as
-#   - author (created_by) of all the objects (except attack patterns, sent without author)
-#     and only object of a report without linked object (EMPTY_REPORT_REF)
-#   - name of the connector in OpenCTI: "<author_name> ThreatQ Import"
-# Same value in the 3 JSONtoOCTI_*.py scripts: all the imported objects share one author and one connector
-author_name = "CHANGEME"
-url = "CHANGEME"
-token = "CHANGEME"           # API token of a dedicated user
-connector_id = "CHANGEME"    # unique UUID: python3 -c "import uuid; print(uuid.uuid4())"
+# OpenCTI connection (config.py)
+# author_name: author (created_by) of all the objects (except attack patterns, sent without author), only object of a
+# report without linked object (EMPTY_REPORT_REF), and connector name "<author_name> ThreatQ Import"
+author_name = config.AUTHOR_NAME
+url = config.OPENCTI_URL
+token = config.OPENCTI_TOKEN
+connector_id = config.CONNECTOR_ID
+SSL_VERIFY = getattr(config, "OPENCTI_SSL_VERIFY", True)   # False: certificate of OpenCTI not checked
 
-# Files and folders (run from the project folder)
-FILE_PREFIX = "CHANGEME"     # same value in all the scripts
-JSON_DIR = "JSON"            # JSON Lines files
-OUTPUT_DIR = "OUTPUTS"       # log and CSV report of each run, created if missing
-LOG_TO_FILE = True           # False: no log file
-# Indicator files read to link the reports to their indicators. After the Expired import (step 8):
-# add FILE_PREFIX + "_indicators_expired.jsonl" and run again with ONLY = ["reports"]
+# Files and folders (config.py, run from the project folder)
+FILE_PREFIX = config.FILE_PREFIX
+JSON_DIR = config.JSON_DIR
+OUTPUT_DIR = config.OUTPUT_DIR    # log and CSV report of each run, created if missing
+LOG_TO_FILE = config.LOG_TO_FILE
+# Indicator files read to link the reports to their indicators (--with-expired: the expired ones too, step 8)
 INDICATOR_FILES = [FILE_PREFIX + "_indicators.jsonl"]
+if args.with_expired:
+    INDICATOR_FILES.append(FILE_PREFIX + "_indicators_expired.jsonl")
 
-# Attack pattern check (read-only, also in DRY_RUN: url and token needed)
-AP_CHECK = True
+# Attack pattern check settings
 MITRE_AUTHOR = "The MITRE Corporation"   # author of the MITRE connector objects, "" = author not checked
 AP_LOG_TOP = 10              # attack patterns logged per status not linked, 0 = table only
 PYCTI_LOG_LEVEL = "warning"  # "info" to display the pycti log lines
@@ -86,18 +164,13 @@ PYCTI_LOG_LEVEL = "warning"  # "info" to display the pycti log lines
 # Types processed, in import order (<FILE_PREFIX>_<type>.jsonl file)
 ORDER = ["organizations", "intrusion_sets", "attack_patterns", "malwares", "yara", "incidents", "vulnerabilities",
          "reports"]
-# [] = all ORDER types, otherwise only these (resume, rerun of one type)
-ONLY = []
-START_LINE = 0               # resume after a crash: second-to-last "Line N" displayed (1st type of ONLY)
-TEST_LIMIT = 0               # 0 = everything, x = first x lines of each type (test)
 
-BATCH_SIZE = 1000            # distinct STIX objects per bundle (author and report linked objects counted in)
 MAX_REFS = 20                # maximum number of "Reference" external references (URL) per object
 DEFAULT_CONFIDENCE = 50
 EMPTY_REPORT_REF = True      # report without linked object: the author is its only object. False: not imported
 MAX_RETRIES = 8              # attempts per bundle on error (504, network drop...)
 RETRY_WAIT = 30              # wait in seconds: 30, 60, 90... (capped at 300)
-PROGRESS_EVERY = 1000        # one progress line every N lines
+PROGRESS_EVERY = 1000        # one progress line every N lines, with the rate and the estimated time left
 DATE_FMT = "%Y-%m-%dT%H:%M:%SZ"
 
 # Indicator patterns, identical to TYPES / HASHES of JSONtoOCTI_Indicators.py (same STIX ID)
@@ -136,10 +209,8 @@ LABEL_ATTRIBUTES = {
 }
 # Also read: "Reference" (URL external references), "TLP" and "Incident Type". Other attributes are ignored.
 
-# Adversaries spelled in several ways: {"ThreatQ name": "name kept"}, same list in JSONtoOCTI_Indicators.py
-ADVERSARY_RENAME = {
-    # "APT 29": "APT29",
-}
+# Adversaries spelled in several ways: config.py (shared with JSONtoOCTI_Indicators.py)
+ADVERSARY_RENAME = config.ADVERSARY_RENAME
 
 # ThreatQ TLP -> STIX marking, DEFAULT_TLP if missing
 # Priority: the TLP attribute of the object, then the TLP of the sources
@@ -168,12 +239,6 @@ TLP_NAMES = {stix2.TLP_WHITE.id: "CLEAR", stix2.TLP_GREEN.id: "GREEN", stix2.TLP
 MITRE_NAME = re.compile(r"^(T\d{4}(?:\.\d{3})?)\s+-\s+(.+)$", re.I)
 # Start of line of the indicator files: fast read of tq_id without parsing the whole line
 TQ_ID_START = re.compile(r'^\{"tq_id": (\d+)')
-
-
-# Utilities
-
-def log(msg):
-    print(time.strftime("%H:%M:%S") + "  " + msg, flush=True)
 
 
 # Copy of the terminal output (stdout and stderr) in <OUTPUT_DIR>/<script name>_<YYYYMMDD_HHMMSS>.log
@@ -219,7 +284,7 @@ def start_log_file():
 
 LOG_FILE = start_log_file() if LOG_TO_FILE else None
 if LOG_FILE:
-    log("Log file: " + LOG_FILE)
+    log("[INFO] Log file: " + LOG_FILE)
 
 
 stats = Counter()   # counters displayed in the final summary
@@ -233,8 +298,13 @@ AUTHOR = stix2.Identity(
 
 
 def to_utc(value):
-    """ThreatQ date -> UTC datetime without timezone."""
-    d = parse(str(value))
+    """ThreatQ date -> UTC datetime without timezone. ISO dates (written by the extraction) are read by
+    fromisoformat, fast. Other formats: dateutil, slower."""
+    s = str(value)
+    try:
+        d = datetime.fromisoformat(s)
+    except ValueError:
+        d = parse(s)
     if d.tzinfo is not None:
         d = d.astimezone(timezone.utc).replace(tzinfo=None)
     return d
@@ -611,7 +681,7 @@ def check_attack_patterns():
                 if link.get("type") == "attack_pattern":
                     events[link.get("id")] += 1
     else:
-        log(f"[WARN] {path_of('reports')} not found: events_linked left at 0")
+        log(f"[WARNING] {path_of('reports')} not found: events_linked left at 0")
 
     rows = []
     authors = Counter()
@@ -674,17 +744,17 @@ def check_attack_patterns():
         if s not in AP_NOT_LINKED or not sel:
             continue
         top = sel[:AP_LOG_TOP] if AP_LOG_TOP > 0 else []
-        log(f"[WARN] {s}: {len(sel)} attack patterns, {sum(r['events_linked'] for r in sel)} events, "
+        log(f"[WARNING] {s}: {len(sel)} attack patterns, {sum(r['events_linked'] for r in sel)} events, "
             f"{AP_NOT_LINKED[s]}" + (". Most linked:" if top else ""))
         for r in top:
-            line = f"[WARN]   {r['tq_name']} (ThreatQ id {r['tq_id']}, {r['events_linked']} events)"
+            line = f"[WARNING]   {r['tq_name']} (ThreatQ id {r['tq_id']}, {r['events_linked']} events)"
             if s == "OTHER_AUTHOR":
                 line += f", author {r['octi_author'] or 'none'}"
             if r["octi_same_name"]:
                 line += f", same name: {r['octi_same_name']}"
             log(line)
         if top and len(sel) > len(top):
-            log(f"[WARN]   ... {len(sel) - len(top)} more in the CSV")
+            log(f"[WARNING]   ... {len(sel) - len(top)} more in the CSV")
     log(f"[INFO] All attack patterns: {out}")
 
     counts = Counter(r["status"] for r in rows)
@@ -696,13 +766,13 @@ def check_attack_patterns():
 
 unknown = [c for c in ONLY if c not in ORDER]
 if unknown:
-    sys.exit("[STOP] ONLY: unknown types: " + ", ".join(unknown) + " (possible values: " + ", ".join(ORDER) + ")")
+    stop("--only: unknown types: " + ", ".join(unknown) + " (possible values: " + ", ".join(ORDER) + ")")
 todo = [c for c in ORDER if not ONLY or c in ONLY]
 absent = [c for c in todo if not os.path.exists(path_of(c))]
 for c in absent:
     if ONLY:
-        sys.exit(f"[STOP] {path_of(c)} not found: run TQtoJSON_Objects.py")
-    log(f"[WARN] {path_of(c)} not found: {c} skipped (type without object, or not exported by TQtoJSON_Objects.py)")
+        stop(f"{path_of(c)} not found: run TQtoJSON_Objects.py")
+    log(f"[WARNING] {path_of(c)} not found: {c} skipped (type without object, or not exported by TQtoJSON_Objects.py)")
 todo = [c for c in todo if c not in absent]
 log("[INFO] Mode " + ("DRY_RUN (nothing sent)" if DRY_RUN else "IMPORT") + ": " + ", ".join(todo))
 
@@ -717,7 +787,7 @@ for code, file_code, fn in (
     IDS[code] = {}
     p = path_of(file_code)
     if not os.path.exists(p):
-        log(f"[WARN] {p} not found: links to {code} will be counted as missing")
+        log(f"[WARNING] {p} not found: links to {code} will be counted as missing")
         continue
     for _, line in read_rows(p):
         row = json.loads(line)
@@ -737,7 +807,8 @@ if "reports" in todo and INDICATOR_FILES:
     for fname in INDICATOR_FILES:
         p = os.path.join(JSON_DIR, fname)
         if not os.path.exists(p):
-            sys.exit(f"[STOP] {p} not found: fix INDICATOR_FILES")
+            stop(f"{p} not found: run TQtoJSON_Indicators.py"
+                 + (" --expired, or run without --with-expired" if "_expired" in fname else ""))
         for _, line in read_rows(p):
             m = TQ_ID_START.match(line)
             if m and int(m.group(1)) not in needed:
@@ -753,18 +824,27 @@ if "reports" in todo and INDICATOR_FILES:
 
 # 3. Connection to OpenCTI: import (not in DRY_RUN), or read-only for the attack pattern check (DRY_RUN included)
 
+def connect():
+    """OpenCTI client. OPENCTI_SSL_VERIFY = False: one warning here instead of one per request."""
+    if not SSL_VERIFY:
+        import urllib3
+        urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+        log("[WARNING] OPENCTI_SSL_VERIFY = False in config.py: the certificate of OpenCTI is not checked")
+    return OpenCTIApiClient(url=url, token=token, ssl_verify=SSL_VERIFY, log_level=PYCTI_LOG_LEVEL)
+
+
 ap_check = AP_CHECK and "attack_patterns" in todo
 client = None
 if DRY_RUN and ap_check:
     try:
-        client = OpenCTIApiClient(url=url, token=token, ssl_verify=True, log_level=PYCTI_LOG_LEVEL)
+        client = connect()
     except Exception as e:
-        sys.exit(f"[STOP] OpenCTI connection failed, needed by the attack pattern check: {e}\n"
-                 "       Fill url and token, or set AP_CHECK = False")
+        stop(f"OpenCTI connection failed, needed by the attack pattern check: {e}. "
+             "Fill OPENCTI_URL and OPENCTI_TOKEN in config.py, or run with --no-ap-check")
 if not DRY_RUN:
-    client = OpenCTIApiClient(url=url, token=token, ssl_verify=True, log_level=PYCTI_LOG_LEVEL)
+    client = connect()
     if not hasattr(client, "send_bundle_to_api"):
-        sys.exit("[FATAL] This pycti version has no send_bundle_to_api: install the exact instance version.")
+        stop("This pycti version has no send_bundle_to_api: install the exact instance version.")
     connector = OpenCTIConnector(
         connector_id=connector_id,
         connector_name=author_name + " ThreatQ Import",
@@ -797,11 +877,12 @@ def send_with_retry(bundle):
             if attempt == MAX_RETRIES:
                 raise RuntimeError(
                     f"Sending failed after {MAX_RETRIES} attempts. "
-                    "Resume with ONLY = [current type] and START_LINE = second-to-last 'Line N' displayed."
+                    "Resume with --only <current type> <following types> --start-line N, "
+                    "N = second-to-last 'Line N' displayed."
                 ) from e
             wait = min(RETRY_WAIT * attempt, 300)
             msg = " ".join(str(e).split())[:120]
-            log(f"[WARN] Sending failed (attempt {attempt}/{MAX_RETRIES}): {msg} -> retrying in {wait} s")
+            log(f"[WARNING] Sending failed (attempt {attempt}/{MAX_RETRIES}): {msg} -> retrying in {wait} s")
             time.sleep(wait)
 
 
@@ -850,9 +931,11 @@ for i, code in enumerate(todo):
         + (f", test limit {TEST_LIMIT}" if TEST_LIMIT else ""))
     built = skipped = errors = 0
     weight = 1   # the author, added to each bundle
+    started = time.time()
     for line_no, line in read_rows(p, start, TEST_LIMIT):
         if line_no % PROGRESS_EVERY == 0:
-            log(f"[INFO] {code}: Line {line_no} / {total_lines}")
+            log(f"[INFO] {code}: Line {line_no} / {total_lines}"
+                + progress(line_no - start, total_lines - line_no, started))
         try:
             row = json.loads(line)
             ents, rels = BUILDERS[code](row)
@@ -885,7 +968,7 @@ log("[INFO] Summary" + (" (DRY_RUN: nothing was sent)" if DRY_RUN else ""))
 for code, (built, skipped, errors) in totals.items():
     log(f"[INFO]   {code:<16} {built:>7} built, {skipped} ignored, {errors} in error")
 for c in absent:
-    log(f"[WARN]   {c:<16} not imported: {path_of(c)} not found")
+    log(f"[WARNING]   {c:<16} not imported: {path_of(c)} not found")
 log(f"[INFO] {sent} STIX objects " + ("ready (not sent)" if DRY_RUN else "sent") + f" in {bundles} bundles. "
     "Objects by type (an object present in several bundles, such as the author, is counted in each):")
 for k, v in sent_by_type.most_common():

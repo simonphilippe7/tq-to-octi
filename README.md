@@ -27,7 +27,7 @@ French version: [README.fr.md](README.fr.md)
 | ThreatQ | OpenCTI | Scripts |
 |---|---|---|
 | Indicators (not Expired) | Indicator + Observable (`based-on`), `indicates` to Malware / Intrusion Set, IP `located-at` Country | `TQtoJSON_Indicators.py`, `JSONtoOCTI_Indicators.py` |
-| Indicators with status Expired | Revoked indicators | same scripts, `EXPORT_EXPIRED = True` |
+| Indicators with status Expired | Revoked indicators | same scripts, `--expired` option |
 | Identities | Organizations | `TQtoJSON_Objects.py`, `JSONtoOCTI_Objects.py` |
 | Adversaries | Intrusion Sets | same |
 | Attack patterns | Linked to the existing MITRE ATT&CK attack patterns by their ID (`Txxxx`), sent as minimal objects | same |
@@ -41,7 +41,7 @@ French version: [README.fr.md](README.fr.md)
 
 Main rules:
 
-- **Author:** the first (oldest) source of each indicator (`author_name` if it has none). `author_name` for all the other objects, except the attack patterns (sent without author, they keep the MITRE one).
+- **Author:** the first (oldest) source of each indicator (`AUTHOR_NAME` if it has none). `AUTHOR_NAME` for all the other objects, except the attack patterns (sent without author, they keep the MITRE one).
 - **TLP:** the most restrictive TLP of the sources, unless the object has a TLP attribute, which takes precedence. For vulnerabilities, the most restrictive of both is kept. `TLP:AMBER+STRICT` is supported.
 - **Labels:** the ThreatQ tags, and the attributes listed in `LABEL_ATTRIBUTES` (`prefix:value`).
 - **Data as is:** ThreatQ values are migrated without cleaning nor normalization (except the renamings listed in `ADVERSARY_RENAME` and `COUNTRY_RENAME`).
@@ -52,6 +52,8 @@ Main rules:
 TQtoOCTI/
 ├── README.md                     this page (English)
 ├── README.fr.md                  French version
+├── .gitignore                    files never published: JSON/, OUTPUTS/, SQL exports, Python cache
+├── config.py                     configuration, delivered with CHANGEME: replace them (see Configuration)
 ├── TQtoJSON_Indicators.py        ThreatQ indicators  -> JSON/<PREFIX>_indicators*.jsonl
 ├── TQtoJSON_Objects.py           other ThreatQ objects -> JSON/<PREFIX>_<type>.jsonl
 ├── JSONtoOCTI_Indicators.py      JSON/<PREFIX>_indicators*.jsonl -> OpenCTI
@@ -85,7 +87,7 @@ The scripts run on two kinds of machines, possibly the same one.
 - Python 3.10 or later (tested with Python 3.12): pycti 7.x does not install on older versions
 - `pip install stix2 python-dateutil "pycti==<exact version of the OpenCTI instance>"`
 
-**Both machines:** a `JSON` folder next to the scripts, created by the extraction scripts if missing. On the ingestion machine, copy the files produced by the extraction into it.
+**Both machines:** a `JSON` folder next to the scripts, created by the extraction scripts if missing. On the ingestion machine, copy the files produced by the extraction into it. Each machine also needs its own filled `config.py` next to the scripts (see [Configuration](#configuration)). `python3 <script>.py --help` works without `config.py` and without PyMySQL or pycti: useful to check a new machine.
 
 ## Optional: working without access to the ThreatQ database
 
@@ -135,9 +137,9 @@ docker run -d --name phpmyadmin --network tq -e PMA_HOST=mariadb -p 127.0.0.1:80
 ### Use the copy
 
 - Step 0: run the checks in the container: `docker exec -it mariadb mariadb -uroot -p <database>`.
-- Step 1: in the `DB` block of the `TQtoJSON_*.py` scripts: `host` = `127.0.0.1`, `port` = `3306`, `user` = `root`, `password` and `database` as above.
+- Step 1: in the `DB` block of `config.py`: `host` = `127.0.0.1`, `port` = `3306`, `user` = `root`, `password` and `database` as above.
 - Steps 2, 4 and 6 run on this machine. It can also be the ingestion machine.
-- Step 9: `FILES_DIR` = full path of the copy of the attachment storage folder.
+- Step 9: `FILES_DIR` in `config.py` = full path of the copy of the attachment storage folder.
 - At the end of the migration, delete the copy: `docker rm -f phpmyadmin mariadb`, `docker volume rm tq_mariadb`, `docker network rm tq`, and the export file.
 
 ## Before you start: the OpenCTI instance
@@ -147,7 +149,7 @@ docker run -d --name phpmyadmin --network tq -e PMA_HOST=mariadb -p 127.0.0.1:80
 | **MITRE ATT&CK connector** run completely | **Yes**, before step 5 | The attack patterns are sent as minimal objects (name + MITRE ID). They merge with the MITRE techniques already in OpenCTI, which keep their description and author. Without them, the import creates attack patterns with no description, and the attack pattern check reports every one as `NOT_FOUND` |
 | **CVE connector** (NVD) run | Recommended, before step 5, when vulnerabilities are migrated | The CVEs only carry labels, external references and TLP. They merge by name with the CVE already present. Without it, the CVEs are created with this content only, until the CVE connector completes them |
 | A dedicated user and its API token | Yes | Technical user for the ingestion (Connectors group, Connector role) |
-| A `connector_id` | Yes | A unique UUID: `python3 -c "import uuid; print(uuid.uuid4())"`, the same in the three `JSONtoOCTI_*.py` scripts |
+| A `CONNECTOR_ID` | Yes | A unique UUID: `python3 -c "import uuid; print(uuid.uuid4())"`, set once in `config.py` |
 
 The attack pattern check of step 5 confirms the first prerequisite: its first line gives the number of attack patterns found in OpenCTI, which must not be 0.
 
@@ -155,32 +157,75 @@ The attack pattern check of step 5 confirms the first prerequisite: its first li
 
 ## Configuration
 
-Each script is configured by the variables at its top. The main ones:
+All the settings are in one file, `config.py`, read by the five scripts. Run options (dry run, import, resume, test limit...) are passed on the command line: nothing to edit in the scripts between two runs.
 
-| Variable | Scripts | Meaning |
+### The config.py file (once)
+
+`config.py` is delivered with `CHANGEME` everywhere. Replace every `CHANGEME`:
+
+| Variable | Used by | Meaning |
 |---|---|---|
-| `FILE_PREFIX` | all | Prefix of the JSON Lines and CSV files: `<PREFIX>_<type>.jsonl`. **Same value in all the scripts** |
-| `JSON_DIR` | all | Folder of the JSON Lines files (`JSON`) |
 | `DB` | `TQtoJSON_*.py` | Database access: `host`, `port`, `user`, `password`, `database` |
-| `SOURCE_FILTER` | `TQtoJSON_*.py` | Only the objects having one of these ThreatQ sources are exported, with the content of these sources only. `{}` / `[]` = no filter |
-| `EXCLUDE`, `ONLY` | `TQtoJSON_Objects.py` | Object types ignored / exported alone (`object_definitions` codes) |
-| `url`, `token`, `connector_id` | `JSONtoOCTI_*.py` | OpenCTI connection |
-| `author_name` | `JSONtoOCTI_*.py` | Organization name, **same value in the three scripts**: author of the objects (indicators: only those without ThreatQ source) and name of the connector in OpenCTI (`<author_name> ThreatQ Import`) |
-| `DRY_RUN` | `TQtoJSON_Objects.py`, `JSONtoOCTI_*.py` | `True`: everything is checked and built, nothing is sent to OpenCTI nor exported (the CSV report of step 5 is still written). The `JSONtoOCTI_*.py` scripts are delivered with `DRY_RUN = True`: set `False` for the real import |
-| `TEST_LIMIT` | most scripts | `0` = everything, `N` = first N lines or objects (test) |
-| `START_LINE` | `JSONtoOCTI_*.py` | Resume after a crash (see each step) |
-| `BATCH_SIZE` | `JSONtoOCTI_Indicators.py`, `JSONtoOCTI_Objects.py` | Distinct STIX objects per bundle sent (`1000`): an object repeated in a batch, such as the author, counts once. Lower it (e.g. `750`) if `504` errors come back often |
-| `AP_CHECK`, `MITRE_AUTHOR`, `AP_LOG_TOP` | `JSONtoOCTI_Objects.py` | Attack pattern check (see [step 5](#5-ingest-the-other-objects)) |
+| `OPENCTI_URL`, `OPENCTI_TOKEN`, `CONNECTOR_ID` | `JSONtoOCTI_*.py` | OpenCTI connection (see [Before you start](#before-you-start-the-opencti-instance)) |
+| `OPENCTI_SSL_VERIFY` | `JSONtoOCTI_*.py` | `True` (delivered value): the certificate of OpenCTI is checked. `False`: not checked, for an instance with a self-signed or internal certificate. The script then logs one `[WARNING]` line at the connection |
+| `AUTHOR_NAME` | `JSONtoOCTI_*.py` | Organization name: author of the objects (indicators: only those without ThreatQ source) and name of the connector in OpenCTI (`<AUTHOR_NAME> ThreatQ Import`) |
+| `FILE_PREFIX` | all | Prefix of the JSON Lines and CSV files: `<PREFIX>_<type>.jsonl` |
+| `JSON_DIR` | all | Folder of the JSON Lines files (`JSON`) |
 | `OUTPUT_DIR`, `LOG_TO_FILE` | all | Folder of the logs and of the CSV report (`OUTPUTS`), created if missing. `LOG_TO_FILE = False`: no log file |
-| `PYCTI_LOG_LEVEL` | `JSONtoOCTI_Objects.py` | pycti own log lines (`"warning"` by default, `"info"` to display them) |
+| `FILES_DIR` | `JSONtoOCTI_Files.py` | Full path of the copy of the ThreatQ attachment storage folder (see [step 9](#9-ingest-the-attachments)) |
+| `SOURCE_FILTER` | `TQtoJSON_*.py` | Source filter per type (`object_definitions` code): a listed type only exports the objects having one of these ThreatQ sources, with the content of these sources only. `"indicator"` key: `TQtoJSON_Indicators.py`, other keys (e.g. `"vulnerability"`): `TQtoJSON_Objects.py`. `{}` (delivered value) = no filter. Example: `{"vulnerability": ["<source name>"]}` |
+| `ADVERSARY_RENAME`, `COUNTRY_RENAME` | `JSONtoOCTI_*.py` | Names spelled in several ways: `{"ThreatQ name": "name kept"}` |
+| `DRY_RUN` | `JSONtoOCTI_*.py` | Mode of the runs, normally set here. `True` (delivered value): dry run, nothing is sent. `False`: real import. `--import` and `--dry-run` override it for one run, without changing `config.py` |
+| `BATCH_SIZE` | `JSONtoOCTI_Indicators.py`, `JSONtoOCTI_Objects.py` | Default number of distinct STIX objects per bundle (`1000`): an object repeated in a batch, such as the author, counts once. Lower it (e.g. `750`) if `504` errors come back often, or use `--batch-size` |
+| `CHECK_SIZE`, `CHECK_HASH` | `JSONtoOCTI_Files.py` | Size and hash checks of the attachments (`True`) |
 
-> **Never commit a configured script.** In the repository, the connection (`url`, `token`, `connector_id`), the database access, `author_name`, `FILE_PREFIX` and `FILES_DIR` stay `CHANGEME`, and the customer-specific lists (`SOURCE_FILTER`, `ADVERSARY_RENAME`, `LABEL_ATTRIBUTES`...) stay generic.
+A script run without `config.py` in its folder stops with `[STOP] config.py not found: put it in the scripts folder, then fill it in (see the README)`.
+
+> **Never publish a filled `config.py`**: once filled, it holds the database password and the OpenCTI token. The repository version keeps `CHANGEME` everywhere. `config.py` is part of the repository, so `.gitignore` does not protect it: before a commit or an upload, check that your filled copy is not the one sent. With Git, `git update-index --skip-worktree config.py` makes Git ignore your local changes to it. `.gitignore` excludes `JSON/`, `OUTPUTS/` and the SQL exports. The scripts create no `__pycache__/` folder (`sys.dont_write_bytecode = True`), so no compiled copy of `config.py` is written to disk. `__pycache__/` stays in `.gitignore` as a safety net. In the repository, `SOURCE_FILTER` stays `{}` and the customer-specific lists of the scripts (`LABEL_ATTRIBUTES`...) stay generic.
+
+### Run options
+
+`python3 <script>.py --help` lists the options of each script. It answers at once, even without `config.py`.
+
+| Script | Option | Meaning |
+|---|---|---|
+| `TQtoJSON_Indicators.py` | `--expired` | Expired indicators only, to `<PREFIX>_indicators_expired.jsonl` (default: the non-revoked ones, to `<PREFIX>_indicators.jsonl`) |
+| | `--test-limit N` | First N indicators only (test) |
+| `TQtoJSON_Objects.py` | `--dry-run` | Plan only (types, tables found, volumes), nothing exported |
+| | `--test-limit N` | First N objects of each type only (test) |
+| | `--only CODE ...` | These types only (`object_definitions` codes shown in the plan) |
+| `JSONtoOCTI_Indicators.py` | `--dry-run` / `--import` | Override of `DRY_RUN` of `config.py` for this run: dry run / real import. Without either option, `DRY_RUN` applies (`True` as delivered: dry run) |
+| | `--expired` | Read `<PREFIX>_indicators_expired.jsonl` (imported as revoked) |
+| | `--start-line N` | Resume a run that stopped before the end (N: see the step) |
+| | `--batch-size N` | Objects per bundle (default: `BATCH_SIZE` of `config.py`) |
+| `JSONtoOCTI_Objects.py` | `--dry-run` / `--import` | Override of `DRY_RUN` of `config.py` for this run: dry run / real import. Without either option, `DRY_RUN` applies (`True` as delivered: dry run). The CSV report of step 5 is written in both modes |
+| | `--only TYPE ...` | These types only: `organizations intrusion_sets attack_patterns malwares yara incidents vulnerabilities reports` |
+| | `--start-line N` | Resume a run that stopped before the end (N: see step 5), applies to the first type processed |
+| | `--test-limit N` | First N lines of each type only (test) |
+| | `--with-expired` | Link the reports to the expired indicators too (step 8): reads both indicator files to find their IDs, sends only the reports, never an indicator |
+| | `--batch-size N` | Objects per bundle (default: `BATCH_SIZE` of `config.py`) |
+| | `--no-ap-check` | Skip the attack pattern check (see [step 5](#5-ingest-the-other-objects)) |
+| `JSONtoOCTI_Files.py` | `--dry-run` / `--import` | Override of `DRY_RUN` of `config.py` for this run: dry run / real import. Without either option, `DRY_RUN` applies (`True` as delivered: dry run) |
+| | `--start-line N` | Resume a run that stopped before the end (N: see the step) |
+| | `--no-check-size`, `--no-check-hash` | Skip the size / hash check of the files |
+
+### Settings kept in the scripts
+
+They belong to the migration logic and only change when the scripts are adapted to another ThreatQ database (see [Reusing the scripts](#reusing-the-scripts-for-another-migration)):
+
+- `TQtoJSON_Objects.py`: `EXCLUDE`, `FILE_NAMES`.
+- `JSONtoOCTI_*.py`: `LABEL_ATTRIBUTES` (not the same list in `JSONtoOCTI_Indicators.py`), `PROGRESS_EVERY` (one progress line every N lines).
+- `JSONtoOCTI_Indicators.py`: `STATUS_POLICY`, `import_tags`, score and confidence settings, `REPEAT_EXAMPLES` (see [Logs](#logs)).
+- `JSONtoOCTI_Objects.py`: `MITRE_AUTHOR`, `AP_LOG_TOP`, `PYCTI_LOG_LEVEL` (`"warning"` by default, `"info"` to display the pycti log lines).
+- `JSONtoOCTI_Files.py`: `REPORT_NAME_FIELD`, `TLP_OVERRIDE`, `CONTENT_TYPES`, `NO_TRIGGER_IMPORT`.
 
 ## Migration steps
 
 Overall order: non-revoked indicators, then the other objects, then the expired indicators, then the report update. The files (step 9) are independent of the other ingestion steps.
 
 Every run writes its full terminal output to `OUTPUTS/` (see [Logs](#logs)): no need to redirect the output.
+
+Before step 1, create and fill `config.py` (see [Configuration](#configuration)). The `JSONtoOCTI_*.py` scripts run as a dry run by default: the real import needs `--import`.
 
 | Step | Machine | Script |
 |---|---|---|
@@ -210,7 +255,7 @@ Expected: a version 10.5 or later (e.g. `10.5.19-MariaDB`), and `[1,2]` for the 
 
 ### 1. Database access
 
-Either work directly on the ThreatQ database, or load an SQL export of it into a MariaDB instance (10.5 or later): see [Optional: working without access to the ThreatQ database](#optional-working-without-access-to-the-threatq-database). Fill the `DB` block of `TQtoJSON_Indicators.py` and `TQtoJSON_Objects.py`: `user`, `password` and `database`.
+Either work directly on the ThreatQ database, or load an SQL export of it into a MariaDB instance (10.5 or later): see [Optional: working without access to the ThreatQ database](#optional-working-without-access-to-the-threatq-database). Fill the `DB` block of `config.py`: `host`, `port`, `user`, `password` and `database`.
 
 ### 2. Extract the non-revoked indicators
 
@@ -218,22 +263,23 @@ Either work directly on the ThreatQ database, or load an SQL export of it into a
 PYTHONIOENCODING=utf-8 python3 TQtoJSON_Indicators.py
 ```
 
-- Recommended first run on a new machine: `TEST_LIMIT = 50` (a few seconds, validates Python, PyMySQL and the database access).
-- Settings for the full export: `TEST_LIMIT = 0`, `EXPORT_EXPIRED = False`, `SOURCE_FILTER = []` (unless only some sources are migrated).
+- Recommended first run on a new machine: `PYTHONIOENCODING=utf-8 python3 TQtoJSON_Indicators.py --test-limit 50` (a few seconds, validates Python, PyMySQL, `config.py` and the database access).
+- Full export: the command above, with no option. `SOURCE_FILTER` of `config.py` without `"indicator"` key (unless only some sources are migrated: `{"indicator": ["<source name>"]}`).
 - Output: `JSON/<PREFIX>_indicators.jsonl`.
-- **Check:** `Check: OK` and `Scope check: OK` at the end of the output, and no `ERRORS` or `WARNING` line.
-- **Read errors:** an indicator that cannot be read does not stop the script. It is logged (`[ERROR] indicator <id>: skipped ...`), the export goes on, and the summary lists the skipped ThreatQ ids on the `ERRORS: ...` line (`Check` then shows `MISMATCH`). An unreadable field is logged on a `[WARN]` line and left empty. In both cases, keep the log file of the run for analysis.
+- **Check:** `Check: OK` and `Scope check: OK` at the end of the output, and no `[WARNING]` or `[ERROR]` line.
+- **Read errors:** an indicator that cannot be read does not stop the script. It is logged (`[ERROR] indicator <id>: skipped ...`), the export goes on, and the summary lists the skipped ThreatQ ids on the line `[ERROR] N indicators skipped, ThreatQ ids: ...` (`Check` then shows `MISMATCH`). An unreadable field is logged on a `[WARNING]` line and left empty. In both cases, keep the log file of the run for analysis.
 
 ### 3. Ingest the non-revoked indicators
 
 ```bash
-python3 JSONtoOCTI_Indicators.py
+python3 JSONtoOCTI_Indicators.py            # dry run
+python3 JSONtoOCTI_Indicators.py --import   # import
 ```
 
-- Settings: `path = os.path.join(JSON_DIR, FILE_PREFIX + "_indicators.jsonl")`, `START_LINE = 0`.
-- **Dry run first** with `DRY_RUN = True` (the default): no connection to OpenCTI, nothing is sent. The output shows `Mode DRY_RUN (nothing sent): JSON/<PREFIX>_indicators.jsonl`, and the summary gives `N bundles ready (not sent). Objects by type ...`. Then `DRY_RUN = False` for the import.
+- Reads `JSON/<PREFIX>_indicators.jsonl`.
+- **Dry run first** (the default, `DRY_RUN = True` in `config.py`): no connection to OpenCTI, nothing is sent. The output shows `Mode DRY_RUN (nothing sent): JSON/<PREFIX>_indicators.jsonl`, and the summary gives `N bundles ready (not sent). Objects by type ...`. Then run again with `--import`.
 - **Check:** the summary gives `N bundles sent. Objects sent by type ...`, then one line per type (indicators, observables, relationships, authors...). An object present in several bundles (author, intrusion set or country shared by many indicators) is counted in each.
-- **Resume after a crash:** set `START_LINE` to the second-to-last `Line N` displayed, then run again.
+- **Resume a run that stopped before the end:** `python3 JSONtoOCTI_Indicators.py --import --start-line N`, N = second-to-last `Line N` displayed.
 
 ### 4. Extract the other objects
 
@@ -241,7 +287,7 @@ python3 JSONtoOCTI_Indicators.py
 PYTHONIOENCODING=utf-8 python3 TQtoJSON_Objects.py
 ```
 
-- Settings: `TEST_LIMIT = 0`, `DRY_RUN = False`, `ONLY = set()`. `DRY_RUN = True` only displays the plan (types, tables found, volumes).
+- Full export: the command above, with no option. `--dry-run` only displays the plan (types, tables found, volumes), `--test-limit N` exports the first N objects of each type (test).
 - Output in `JSON/`, one file per type with objects:
   - `<PREFIX>_organizations.jsonl`
   - `<PREFIX>_intrusion_sets.jsonl`
@@ -252,26 +298,27 @@ PYTHONIOENCODING=utf-8 python3 TQtoJSON_Objects.py
   - `<PREFIX>_vulnerabilities.jsonl`
   - `<PREFIX>_reports.jsonl`
   - `<PREFIX>_files.jsonl` (ingested at step 9)
-- **Vulnerabilities:** without a filter, every vulnerability is exported with the content of all its sources (NVD...). Restrict them with `SOURCE_FILTER = {"vulnerability": ["<source name>"]}`: only the vulnerabilities having this source are exported, with the attribute values and descriptions of this source only. The output then shows `Source filter vulnerability: <name> (id <id>)`, and the plan line ends with `| only sources: <name>`. A name missing from the ThreatQ `sources` table stops the script (`[STOP] SOURCE_FILTER ...: sources not found in the sources table`). To skip the vulnerabilities, add `"vulnerability"` to `EXCLUDE`.
-- **Check:** `OK` for every type in the `Global summary` section, and no `ERRORS` or `WARNING` line.
-- **Read errors:** same behaviour as step 2 (`[ERROR] <type> <id>: object skipped ...`, ThreatQ ids listed on the `ERRORS: ...` line of each type).
-- **Rerun some types only:** `ONLY = {"<code>", ...}` with the `object_definitions` codes shown in the plan (e.g. `ONLY = {"adversary"}`).
+- **Vulnerabilities:** without a filter, every vulnerability is exported with the content of all its sources (NVD...). Restrict them with `SOURCE_FILTER = {"vulnerability": ["<source name>"]}` in `config.py`: only the vulnerabilities having this source are exported, with the attribute values and descriptions of this source only. The output then shows `Source filter vulnerability: <name> (id <id>)`, and the plan line ends with `| only sources: <name>`. A name missing from the ThreatQ `sources` table stops the script (`[STOP] SOURCE_FILTER ...: sources not found in the sources table`). To skip the vulnerabilities, add `"vulnerability"` to `EXCLUDE` in `TQtoJSON_Objects.py`.
+- **Check:** `OK` for every type in the `Global summary` section, and no `[WARNING]` or `[ERROR]` line.
+- **Read errors:** same behaviour as step 2 (`[ERROR] <type> <id>: object skipped ...`, ThreatQ ids listed on the line `[ERROR] N objects skipped, ThreatQ ids: ...` of each type).
+- **Rerun some types only:** `--only <code> ...` with the `object_definitions` codes shown in the plan (e.g. `--only adversary`).
 
 ### 5. Ingest the other objects
 
 Prerequisites: step 3 completed (the reports reference the indicators already in OpenCTI) and the [MITRE ATT&CK connector](#before-you-start-the-opencti-instance) run.
 
 ```bash
-python3 JSONtoOCTI_Objects.py
+python3 JSONtoOCTI_Objects.py            # dry run and attack pattern check
+python3 JSONtoOCTI_Objects.py --import   # import
 ```
 
-Settings: `INDICATOR_FILES = [FILE_PREFIX + "_indicators.jsonl"]`, `ONLY = []`, `START_LINE = 0`, `TEST_LIMIT = 0`, `AP_CHECK = True`.
+No other option needed: all the types, attack pattern check on, reports linked to the non-revoked indicators only.
 
-Types sent in this order: organizations, intrusion_sets, attack_patterns, malwares, yara, incidents, vulnerabilities, reports. A missing file is skipped with a warning (`[WARN] JSON/<PREFIX>_<type>.jsonl not found: <type> skipped ...`), except for a type listed in `ONLY`, which stops the script.
+Types sent in this order: organizations, intrusion_sets, attack_patterns, malwares, yara, incidents, vulnerabilities, reports. A missing file is skipped with a warning (`[WARNING] JSON/<PREFIX>_<type>.jsonl not found: <type> skipped ...`), except for a type listed in `--only`, which stops the script.
 
 **5a. Dry run and attack pattern check (before the first import)**
 
-Run first with `DRY_RUN = True`. Nothing is sent, but the script connects to OpenCTI **read-only** for the attack pattern check: `url` and `token` must be filled.
+Run first as a dry run: `python3 JSONtoOCTI_Objects.py`. Nothing is sent, but the script connects to OpenCTI **read-only** for the attack pattern check: `OPENCTI_URL` and `OPENCTI_TOKEN` must be filled in `config.py`.
 
 Each ThreatQ attack pattern is looked up in OpenCTI by the STIX ID the import will send (computed from its MITRE ID):
 
@@ -280,7 +327,7 @@ Each ThreatQ attack pattern is looked up in OpenCTI by the STIX ID the import wi
 Attack pattern check (status, attack patterns, links to events):
   NOT_FOUND ...
 Authors of the attack patterns found in OpenCTI: The MITRE Corporation N
-[WARN] NOT_FOUND: ... attack patterns, ... events, not in OpenCTI, the import creates a new attack pattern. Most linked:
+[WARNING] NOT_FOUND: ... attack patterns, ... events, not in OpenCTI, the import creates a new attack pattern. Most linked:
 All attack patterns: OUTPUTS/<PREFIX>_attack_patterns_octi_check_<YYYYMMDD_HHMMSS>.csv
 ```
 
@@ -295,36 +342,36 @@ All attack patterns: OUTPUTS/<PREFIX>_attack_patterns_octi_check_<YYYYMMDD_HHMMS
 
 - Run this check **before the first import**: afterwards, the attack patterns created by the import exist in OpenCTI and show as `OTHER_AUTHOR`.
 - The techniques deprecated by MITRE are imported by the MITRE connector: they show as `OK`.
-- `MITRE_AUTHOR = ""` disables the author check (instance where several connectors create attack patterns). `AP_CHECK = False` disables the whole check.
-- `AP_LOG_TOP` sets how many attack patterns are logged per status (`0` = table only). All of them are in the CSV: see [The OUTPUTS folder](#the-outputs-folder-logs-and-report).
+- `MITRE_AUTHOR = ""` in `JSONtoOCTI_Objects.py` disables the author check (instance where several connectors create attack patterns). `--no-ap-check` skips the whole check.
+- `AP_LOG_TOP` (in `JSONtoOCTI_Objects.py`) sets how many attack patterns are logged per status (`0` = table only). All of them are in the CSV: see [The OUTPUTS folder](#the-outputs-folder-logs-and-report).
 - Also check the summary: one line `vulnerabilities with TLP <TLP>: N` per TLP, and the line `attack pattern check: ...` (or `all linked`).
 
 **5b. Import**
 
-Then `DRY_RUN = False`. The check runs again before anything is sent.
+Then `python3 JSONtoOCTI_Objects.py --import`. The check runs again before anything is sent.
 
 - At this step, the reports only reference the non-revoked indicators (the links to expired indicators are counted, not created: see step 8).
 - Write down the line `N indicators linked to the reports, M found` of the log: it is compared at step 8.
 - The summary gives the number of bundles and the objects sent by type (`... STIX objects sent in N bundles. Objects by type ...`), the author counted once per bundle.
-- **Resume after a crash:** `ONLY = [type in progress and the following types]`, `START_LINE` = second-to-last `Line N` displayed (`START_LINE` only applies to the first type of `ONLY`), then run again.
+- **Resume a run that stopped before the end:** `python3 JSONtoOCTI_Objects.py --import --only <type in progress> <following types> --start-line N`, N = second-to-last `Line N` displayed (`--start-line` only applies to the first type listed). Example: `--import --only vulnerabilities reports --start-line 12000`.
 
 ### 6. Extract the expired indicators
 
 ```bash
-PYTHONIOENCODING=utf-8 python3 TQtoJSON_Indicators.py
+PYTHONIOENCODING=utf-8 python3 TQtoJSON_Indicators.py --expired
 ```
 
-- Setting: `EXPORT_EXPIRED = True`.
 - Output: `JSON/<PREFIX>_indicators_expired.jsonl`.
-- **Check:** `Check: OK` and `Scope check: OK` at the end of the output, and no `ERRORS` or `WARNING` line (see step 2).
+- **Check:** `Check: OK` and `Scope check: OK` at the end of the output, and no `[WARNING]` or `[ERROR]` line (see step 2).
 
 ### 7. Ingest the expired indicators
 
 ```bash
-python3 JSONtoOCTI_Indicators.py
+python3 JSONtoOCTI_Indicators.py --import --expired
 ```
 
-- Settings: `path = os.path.join(JSON_DIR, FILE_PREFIX + "_indicators_expired.jsonl")`, `START_LINE = 0`, `DRY_RUN = False` (a dry run first is possible, as at step 3).
+- Reads `JSON/<PREFIX>_indicators_expired.jsonl`. A dry run first is possible, as at step 3: `python3 JSONtoOCTI_Indicators.py --expired`.
+- Resume a run that stopped before the end: add `--start-line N`, as at step 3.
 - The indicators are imported as revoked.
 
 ### 8. Update the reports
@@ -332,31 +379,28 @@ python3 JSONtoOCTI_Indicators.py
 Links the reports to the expired indicators. Prerequisite: step 7 completed.
 
 ```bash
-python3 JSONtoOCTI_Objects.py
+python3 JSONtoOCTI_Objects.py --import --only reports --with-expired
 ```
 
-Settings in `JSONtoOCTI_Objects.py`:
+**No indicator is sent again at this step.** `JSONtoOCTI_Objects.py` never sends indicators: it reads the indicator files only to find the STIX IDs of the indicators linked to each report. What happens:
 
-```python
-INDICATOR_FILES = [FILE_PREFIX + "_indicators.jsonl", FILE_PREFIX + "_indicators_expired.jsonl"]
-ONLY = ["reports"]
-START_LINE = 0
-TEST_LIMIT = 0
-DRY_RUN = False
-```
+1. The script lists the ThreatQ ids of the indicators linked to the reports.
+2. `--with-expired` makes it look for them in both files, `<PREFIX>_indicators.jsonl` and `<PREFIX>_indicators_expired.jsonl`, and compute their STIX IDs from their pattern, as `JSONtoOCTI_Indicators.py` does.
+3. `--only reports` sends the reports only, each with its full list of linked objects (non-revoked and expired indicators, attack patterns, intrusion sets, malware, CVE).
 
-The reports are sent again with all their indicators. Their IDs are deterministic: the existing reports are updated, no duplicate is created.
+Both files are read so that each report is sent with its complete list: a report sent with its expired indicators only could lose its other links. Their IDs are deterministic: the existing reports are updated, no duplicate is created.
 
 - **Check in the log:**
   - `N indicators linked to the reports, M found`: M higher than at step 5
   - `links report -> indicator missing from INDICATOR_FILES ...`: much lower than at step 5 (a remainder is expected: indicator types not handled by the ingestion)
 - **Check in OpenCTI:** open a report linked to an expired indicator, the revoked indicator must appear in its content.
-- Afterwards, restore the defaults: `ONLY = []`, `INDICATOR_FILES = [FILE_PREFIX + "_indicators.jsonl"]`.
+- Nothing to restore afterwards: the options only apply to this run.
 
 ### 9. Ingest the attachments
 
 ```bash
-python3 JSONtoOCTI_Files.py
+python3 JSONtoOCTI_Files.py            # dry run: files checked
+python3 JSONtoOCTI_Files.py --import   # import
 ```
 
 Prerequisite: a copy of the ThreatQ attachment storage folder on the ingestion machine, keeping its sub-folders (e.g. `5/c/62c3ce0f08db7de4f2441cc67b68b1`). This step does not depend on the other ingestion steps.
@@ -369,22 +413,22 @@ sudo find / -path "*5/c/62c3ce0f08db7de4f2441cc67b68b1*" 2>/dev/null
 
 The storage folder is everything before `5/c/...` in the result.
 
-Settings in `JSONtoOCTI_Files.py`:
+Settings:
 
-- `FILES_DIR`: full path of the copy on the machine running the script (`~` is not accepted). It is prefixed to the relative `path` of each file: `FILES_DIR = "/var/log/threatq"` gives `/var/log/threatq/5/c/62c3ce0f08db7de4f2441cc67b68b1`. As long as it is `CHANGEME`, the script stops with `[STOP] FILES_DIR not found: CHANGEME ...`.
-- `CHECK_SIZE = True`, `CHECK_HASH = True`, `START_LINE = 0`.
-- Optional: `REPORT_NAME_FIELD` (`"title"` by default), `TLP_OVERRIDE` (`{}` by default, e.g. `{2: "AMBER"}`), `NO_TRIGGER_IMPORT` (`True` by default).
+- `FILES_DIR` in `config.py`: full path of the copy on the machine running the script (`~` is not accepted). It is prefixed to the relative `path` of each file: `FILES_DIR = "/var/log/threatq"` gives `/var/log/threatq/5/c/62c3ce0f08db7de4f2441cc67b68b1`. As long as it is `CHANGEME`, the script stops with `[STOP] FILES_DIR not found: CHANGEME ...`.
+- `CHECK_SIZE = True` and `CHECK_HASH = True` in `config.py` (delivered values). `--no-check-size` or `--no-check-hash` skips a check for one run.
+- Optional, in `JSONtoOCTI_Files.py`: `REPORT_NAME_FIELD` (`"title"` by default), `TLP_OVERRIDE` (`{}` by default, e.g. `{2: "AMBER"}`), `NO_TRIGGER_IMPORT` (`True` by default).
 
-First run with `DRY_RUN = True` (the default, nothing is sent): checks that each file is present and intact (size and hash).
+First run as a dry run (`python3 JSONtoOCTI_Files.py`, nothing is sent): checks that each file is present and intact (size and hash).
 
 - **Check:**
   - `N files checked and ready (not sent)`, N = number of lines of `<PREFIX>_files.jsonl`
   - `0 files not found on disk` and `0 files rejected by the integrity check`
 
-Then `DRY_RUN = False` for the real import: one report per file, the file attached under its original name.
+Then `python3 JSONtoOCTI_Files.py --import` for the real import: one report per file, the file attached under its original name.
 
 - **Check:** `N files attached to their report` in the output, then search the report title in OpenCTI: the file must be attached under its original name.
-- **Resume after a crash:** `START_LINE` = last `Line N` displayed, then run again.
+- **Resume a run that stopped before the end:** `python3 JSONtoOCTI_Files.py --import --start-line N`, N = last `Line N` displayed.
 
 ## The OUTPUTS folder: logs and report
 
@@ -399,9 +443,12 @@ OUTPUTS/<script name>_<YYYYMMDD_HHMMSS>.log      e.g. OUTPUTS/TQtoJSON_Objects_2
 ```
 
 - One file per run, named after the script and its start date and time (clock of the machine): a new run never overwrites a previous log.
-- The first line of the output gives the path of the file: `Log file: OUTPUTS/...`.
-- The file is written line by line: after a crash, it holds everything displayed until the crash.
-- `LOG_TO_FILE = False` disables it.
+- The first line of the output gives the path of the file: `[INFO] Log file: OUTPUTS/...`.
+- Every line has the same format: time, label, message, e.g. `14:02:31  [INFO] Line 120000 / 2400000 (850 lines/s, ~45 min left)`. The labels are `[INFO]`, `[WARNING]` (to review, the run goes on), `[ERROR]` (a line or an object skipped) and `[STOP]` (the script stops). To list what needs a look: `grep -E "WARNING|ERROR|STOP" OUTPUTS/<log file>`.
+- Progress lines give the rate and the estimated time left, computed from the start of the run (an estimate: it moves with the load of OpenCTI).
+- Repeated messages of `JSONtoOCTI_Indicators.py` (`Unsupported type`, `Attribute ignored`): only the first 5 of each kind are logged (`REPEAT_EXAMPLES`), the summary gives the total per kind under `Repeated messages`.
+- The file is written line by line: if the script stops before the end, it holds everything displayed until then.
+- `LOG_TO_FILE = False` in `config.py` disables it.
 - Keep the logs of the production runs: they are the trace of the migration (counts, checks, ThreatQ ids of the skipped objects).
 
 ### `<PREFIX>_attack_patterns_octi_check_<YYYYMMDD_HHMMSS>.csv` (step 5)
@@ -431,28 +478,32 @@ One row per ThreatQ attack pattern, compared with **the attack patterns of the O
 
 | Symptom | Cause and fix |
 |---|---|
-| `UnicodeDecodeError` during the extraction | Handled since the hexadecimal transfer of the texts. If it still happens, the object is skipped and listed on the `ERRORS: ...` line: send the full output for analysis |
+| `[STOP] config.py not found` | `config.py` is missing from the scripts folder, or the script is run from another folder: run it from the project folder, next to `config.py` (see [Configuration](#configuration)) |
+| `error: unrecognized arguments: ...` | Option unknown to this script: check `python3 <script>.py --help` |
+| `UnicodeDecodeError` during the extraction | Handled since the hexadecimal transfer of the texts. If it still happens, the object is skipped and listed on the `[ERROR] ... skipped, ThreatQ ids: ...` line: send the full output for analysis |
 | `[STOP] Missing columns: ...` | The ThreatQ schema differs from the expected one: the queries must be adapted |
-| `Check: MISMATCH` | Objects skipped (see the `ERRORS` line) or database modified during the export |
-| `[WARN] Sending failed (attempt x/8) ... -> retrying in N s` | OpenCTI overloaded (504) or network drop: the script retries by itself. After 8 attempts, resume with `START_LINE` |
-| `[STOP] OpenCTI connection failed, needed by the attack pattern check` | `DRY_RUN = True` with `AP_CHECK = True` needs `url` and `token`. Fill them, or set `AP_CHECK = False` |
-| `[STOP] FILES_DIR not found: ...` | `FILES_DIR` of `JSONtoOCTI_Files.py` not filled or wrong: full path of the copy of the attachment storage folder (see step 9) |
+| `Check: MISMATCH` | Objects skipped (see the `[ERROR] ... skipped` line) or database modified during the export |
+| `[STOP] SOURCE_FILTER in config.py must be a dictionary` | `SOURCE_FILTER` is written as a list: use one key per type, e.g. `{"indicator": ["<source name>"]}` |
+| `SSLError`, `CERTIFICATE_VERIFY_FAILED` | The certificate of OpenCTI is self-signed or issued by an internal authority: `OPENCTI_SSL_VERIFY = False` in `config.py` |
+| `[WARNING] Sending failed (attempt x/8) ... -> retrying in N s` | OpenCTI overloaded (504) or network drop: the script retries by itself. After 8 attempts, resume with `--start-line` (see the step) |
+| `[STOP] OpenCTI connection failed, needed by the attack pattern check` | The dry run with the attack pattern check needs `OPENCTI_URL` and `OPENCTI_TOKEN`. Fill them in `config.py`, or run with `--no-ap-check` |
+| `[STOP] FILES_DIR not found: ...` | `FILES_DIR` of `config.py` not filled or wrong: full path of the copy of the attachment storage folder (see step 9) |
 | `No module named pip` | Install the `python3-pip` system package |
 
 ## Reusing the scripts for another migration
 
-The scripts are delivered generic: `CHANGEME` for the connection, the database and the prefixes, no source filter, no renaming. To adapt them to a ThreatQ database:
+The scripts are delivered generic: `config.py` holds `CHANGEME` for the connection, the database and the prefixes, no renaming and no source filter. To adapt them to a ThreatQ database:
 
-| Variable | Scripts | To adapt |
+| Variable | File | To adapt |
 |---|---|---|
-| `DB["database"]` | `TQtoJSON_*.py` | Name of the ThreatQ database |
-| `FILE_PREFIX` | all | Prefix of the files, the same everywhere |
-| `author_name` | `JSONtoOCTI_*.py` | Author of the objects and name of the connector |
-| `SOURCE_FILTER` | `TQtoJSON_*.py` | Sources to keep (e.g. the source of the vulnerabilities enriched by the customer) |
+| `DB["database"]` | `config.py` | Name of the ThreatQ database |
+| `FILE_PREFIX` | `config.py` | Prefix of the files, used by all the scripts |
+| `AUTHOR_NAME` | `config.py` | Author of the objects and name of the connector |
+| `SOURCE_FILTER` | `config.py` | Sources to keep, per type (e.g. the source of the vulnerabilities enriched by the customer) |
 | `EXCLUDE`, `FILE_NAMES` | `TQtoJSON_Objects.py` | Object types to migrate and file names |
 | `LABEL_ATTRIBUTES` | `JSONtoOCTI_*.py` | ThreatQ attributes turned into labels, including the customer-specific attributes |
-| `ADVERSARY_RENAME`, `COUNTRY_RENAME` | `JSONtoOCTI_*.py` | Renamings of names spelled in several ways |
+| `ADVERSARY_RENAME`, `COUNTRY_RENAME` | `config.py` | Renamings of names spelled in several ways |
 | `STATUS_POLICY` | `JSONtoOCTI_Indicators.py` | Handling of each ThreatQ indicator status |
 | `CONTENT_TYPES`, `TLP_OVERRIDE` | `JSONtoOCTI_Files.py` | MIME types and manual TLP of the attachments |
 
-Run every step on a test instance first, with `TEST_LIMIT` and `DRY_RUN`, before the production import.
+Run every step on a test instance first, with `--test-limit` and the dry run, before the production import.

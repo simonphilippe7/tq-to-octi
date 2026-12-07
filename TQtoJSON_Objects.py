@@ -4,55 +4,90 @@
 # descriptions, tags and links. Tables and columns are detected in the database: nothing is assumed.
 # An unreadable object is logged and skipped, the export goes on.
 #
-# DRY_RUN = True: only displays the plan (types, tables found, volumes).
-# Run: python3 TQtoJSON_Objects.py (output also written to OUTPUTS/)
+# --dry-run: only displays the plan (types, tables found, volumes).
+# Settings (database, prefix, folders, source filter): config.py. Run options: on the command line (--help).
+# Output lines: HH:MM:SS  [INFO|WARNING|ERROR|STOP]  message.
+# Run: python3 TQtoJSON_Objects.py [--dry-run] [--test-limit N] [--only CODE ...] (output also written to OUTPUTS/)
 # Requirements: pip install pymysql
 
+import argparse
+import datetime
+import decimal
 import json
 import os
 import sys
-import decimal
-import datetime
 import time
 from collections import Counter
 
-import pymysql
-import pymysql.cursors
 
-DB = dict(
-    host="127.0.0.1",
-    port=3306,
-    user="CHANGEME",
-    password="CHANGEME",
-    database="CHANGEME",
-    charset="utf8mb4",
-)
+def log(msg):
+    """One output line: time, then the label ([INFO], [WARNING], [ERROR] or [STOP]) given in msg."""
+    print(time.strftime("%H:%M:%S") + "  " + msg, flush=True)
 
-# Prefix of the output files (same value in all the scripts)
-FILE_PREFIX = "CHANGEME"
 
-# 0 = full export, x = test limit (per type)
-TEST_LIMIT = 0
+def stop(msg):
+    """Logs a [STOP] line and ends the script (exit code 1)."""
+    log("[STOP] " + msg)
+    sys.exit(1)
 
-# True = plan only (nothing is exported), False = export
-DRY_RUN = False
+
+def progress(done, remaining, started, unit="lines"):
+    """Rate and estimated time left, e.g. " (850 lines/s, ~45 min left)". Empty during the first second."""
+    elapsed = time.time() - started
+    if done <= 0 or elapsed < 1:
+        return ""
+    rate = done / elapsed
+    left = int(max(remaining, 0) / rate)
+    if left >= 3600:
+        eta = f"{left // 3600} h {left % 3600 // 60:02d} min"
+    elif left >= 60:
+        eta = f"{left // 60} min"
+    else:
+        eta = f"{left} s"
+    return f" ({rate:.1f} {unit}/s, ~{eta} left)" if rate < 10 else f" ({rate:.0f} {unit}/s, ~{eta} left)"
+
+
+# Run options (python3 TQtoJSON_Objects.py --help), read first: --help needs neither config.py nor PyMySQL
+parser = argparse.ArgumentParser(description="Exports the ThreatQ objects other than indicators to JSON Lines.")
+parser.add_argument("--dry-run", action="store_true",
+                    help="display the plan only (types, tables found, volumes), export nothing")
+parser.add_argument("--test-limit", type=int, default=0, metavar="N",
+                    help="export the first N objects of each type only (test). Default 0 = everything")
+parser.add_argument("--only", nargs="+", default=[], metavar="CODE",
+                    help="export these types only, object_definitions codes shown in the plan "
+                         "(e.g. --only adversary event). Default: all non-excluded types")
+args = parser.parse_args()
+
+# Settings shared by all the scripts: config.py, in the scripts folder
+# No __pycache__ folder: config.py is not compiled to disk (the compiled copy would hold its secrets)
+sys.dont_write_bytecode = True
+try:
+    import config  # noqa: E402
+except ImportError:
+    stop("config.py not found: put it in the scripts folder, then fill it in (see the README)")
+import pymysql  # noqa: E402
+import pymysql.cursors  # noqa: E402
+
+DB = dict(config.DB, charset="utf8mb4")
+FILE_PREFIX = config.FILE_PREFIX
+JSON_DIR = config.JSON_DIR          # output files, created if missing
+OUTPUT_DIR = config.OUTPUT_DIR      # logs, created if missing
+LOG_TO_FILE = config.LOG_TO_FILE    # True: terminal output also written to <OUTPUT_DIR>/<script name>_<YYYYMMDD_HHMMSS>.log
+
+TEST_LIMIT = args.test_limit        # 0 = full export, x = test limit (per type)
+DRY_RUN = args.dry_run              # True = plan only (nothing is exported)
+ONLY = set(args.only)               # empty = all non-excluded types
 
 # Types not exported (object_definitions codes). Indicators: TQtoJSON_Indicators.py
 EXCLUDE = {"indicator", "campaign", "course_of_action"}
 
-# Source filter per type: a listed type only exports the objects having one of these sources, with the content of
-# these sources only. Example: {"vulnerability": ["<ThreatQ source name>"]}. {} = no filter
-SOURCE_FILTER = {}
-
-# Empty = all non-excluded types. Otherwise, only these codes (to rerun a single type)
-ONLY = set()
-
-# Folders of the output files and of the logs (created if missing)
-JSON_DIR = "JSON"
-OUTPUT_DIR = "OUTPUTS"
-
-# True: terminal output also written to <OUTPUT_DIR>/<script name>_<YYYYMMDD_HHMMSS>.log
-LOG_TO_FILE = True
+# Source filter per type (config.py): a listed type only exports the objects having one of these sources, with the
+# content of these sources only. The "indicator" key is read by TQtoJSON_Indicators.py only. {} = no filter
+SOURCE_FILTER = getattr(config, "SOURCE_FILTER", {})
+if not isinstance(SOURCE_FILTER, dict):
+    stop('SOURCE_FILTER in config.py must be a dictionary, e.g. {"vulnerability": ["<ThreatQ source name>"]}')
+SOURCE_FILTER = {code: ([names] if isinstance(names, str) else names)
+                 for code, names in SOURCE_FILTER.items() if code != "indicator"}
 
 # Output file name per object_definitions code: <FILE_PREFIX>_<name>.jsonl (default: ThreatQ table name)
 FILE_NAMES = {
@@ -208,7 +243,6 @@ def build_sql(d, after_id=0):
     """Export query of a type: table columns + fields gathered by subqueries, objects with id > after_id."""
     # Texts are sent in hexadecimal and decoded by unhex_field() (MariaDB 10.5 can send them in Latin-1)
     code, tid, t = d["code"], d["id"], d["table"]
-    main = cols[t]
     fk = f"{code}_id"
     fields = [
         "t.*",
@@ -321,9 +355,9 @@ def stream(d, skipped):
                 c.execute(f"SELECT MIN(t.id) FROM `{d['table']}` t WHERE t.id > %s" + scope(d), [last_id])
                 failed = c.fetchone()[0]
             if failed is None:
-                print(f"  [ERROR] {d['code']}: read error after ThreatQ id {last_id}: {type(e).__name__}: {e}")
+                log(f"[ERROR] {d['code']}: read error after ThreatQ id {last_id}: {type(e).__name__}: {e}")
                 return
-            print(f"  [ERROR] {d['code']} {failed}: object skipped (read error {type(e).__name__}: {e})", flush=True)
+            log(f"[ERROR] {d['code']} {failed}: object skipped (read error {type(e).__name__}: {e})")
             skipped.append(failed)
             last_id = failed
 
@@ -361,7 +395,7 @@ def start_log_file():
 
 LOG_FILE = start_log_file() if LOG_TO_FILE else None
 if LOG_FILE:
-    print("Log file: " + LOG_FILE)
+    log("[INFO] Log file: " + LOG_FILE)
 
 conn = pymysql.connect(**DB)
 
@@ -381,9 +415,8 @@ with conn.cursor() as c:
 
 missing = [f"{t}.{col}" for t, cl in REQUIRED.items() for col in cl if col not in cols.get(t, set())]
 if missing:
-    sys.exit("[STOP] Missing columns: " + ", ".join(missing)
-             + "\n       Fix the script before running again.")
-print("Common columns checked: OK")
+    stop("Missing columns: " + ", ".join(missing) + ". Fix the script before running again.")
+log("[INFO] Common columns checked: OK")
 
 # SOURCE_FILTER: source names -> ids (a name not found stops the script)
 filter_ids = {}
@@ -397,10 +430,10 @@ for code, names in SOURCE_FILTER.items():
         found = [(int(i), str(nm)) for i, nm in c.fetchall()]
     lost = [x for x in names if x.lower() not in {nm.lower() for _, nm in found}]
     if lost:
-        sys.exit(f"[STOP] SOURCE_FILTER {code}: sources not found in the sources table: " + ", ".join(lost))
+        stop(f"SOURCE_FILTER {code}: sources not found in the sources table: " + ", ".join(lost))
     filter_ids[code] = sorted(i for i, _ in found)
     filter_names[code] = sorted(set(nm for _, nm in found))
-    print(f"Source filter {code}: " + ", ".join(f"{nm} (id {i})" for i, nm in sorted(found)))
+    log(f"[INFO] Source filter {code}: " + ", ".join(f"{nm} (id {i})" for i, nm in sorted(found)))
 
 # 1. Object types and export plan
 with conn.cursor() as c:
@@ -456,13 +489,13 @@ for type_id, code in defs:
         d["action"] = "export"
     plan.append(d)
 
-print("Plan (id, object_definitions code, ThreatQ table, non-deleted objects, action, file, related tables found):")
+log("[INFO] Plan (id, object_definitions code, ThreatQ table, non-deleted objects, action, file, related tables found):")
 for d in plan:
     count = "" if d["count"] is None else d["count"]
     line = f"  {d['id']:>3}  {d['code']:<24} {d['table'] or '-':<26} {count:>9}  {d['action']}"
     if d["action"] == "export":
         line += f"  -> {d['file']}  [{d['found'] or 'none'}]"
-    print(line)
+    log(("[WARNING]" if d["action"].startswith("BLOCKED") else "[INFO]") + line)
 
 # Configuration checks: an unknown code is probably a typo
 codes = {code for _, code in defs}
@@ -470,15 +503,15 @@ for label, keys in (("EXCLUDE", EXCLUDE), ("ONLY", ONLY), ("FILE_NAMES", FILE_NA
                     ("SOURCE_FILTER", SOURCE_FILTER)):
     unknown = sorted(set(keys) - codes)
     if unknown:
-        print(f"[WARNING] {label}: codes missing from object_definitions: " + ", ".join(unknown))
+        log(f"[WARNING] {label}: codes missing from object_definitions: " + ", ".join(unknown))
 files = Counter(d["file"] for d in plan if d["action"] == "export")
 doubles = [f for f, k in files.items() if k > 1]
 if doubles:
-    sys.exit("[STOP] Several types would write the same file: " + ", ".join(doubles) + " (fix FILE_NAMES)")
+    stop("Several types would write the same file: " + ", ".join(doubles) + " (fix FILE_NAMES)")
 
 if DRY_RUN:
     conn.close()
-    print("DRY_RUN = True: nothing is exported. Check the plan, then set DRY_RUN = False.")
+    log("[INFO] --dry-run: nothing is exported. Check the plan, then run again without --dry-run.")
     sys.exit(0)
 
 # 2. Session settings: no 1 MB limit on JSON_ARRAYAGG, no timeout on a long read
@@ -492,12 +525,12 @@ for d in plan:
     if d["code"] not in LINK_NAMES:
         continue
     if not d["table"] or not d.get("name_col"):
-        print(f"[WARNING] LINK_NAMES: no table or name column for {d['code']}, links left without name")
+        log(f"[WARNING] LINK_NAMES: no table or name column for {d['code']}, links left without name")
         continue
     with conn.cursor() as c:
         c.execute(f"SELECT t.id, t.`{d['name_col']}` FROM `{d['table']}` t WHERE 1 = 1" + alive(cols[d['table']], "t"))
         link_names[d["code"]] = {int(i): conv(v) for i, v in c.fetchall() if v is not None}
-    print(f"Names loaded for links: {len(link_names[d['code']])} {d['code']} ({d['table']}.{d['name_col']})")
+    log(f"[INFO] Names loaded for links: {len(link_names[d['code']])} {d['code']} ({d['table']}.{d['name_col']})")
 
 # 3. Export: 1 file per type, 1 JSON line per object
 os.makedirs(JSON_DIR, exist_ok=True)
@@ -507,7 +540,7 @@ total_skipped = 0
 for d in plan:
     if d["action"] != "export":
         continue
-    print(f"\n=== {d['code']} ({d['table']}) -> {d['file']}: {d['count']} non-deleted objects")
+    log(f"[INFO] === {d['code']} ({d['table']}) -> {d['file']}: {d['count']} non-deleted objects")
     n = bad = with_src = with_attr = with_desc = with_links = with_tlp_attr = 0
     named = Counter()
     unnamed = Counter()
@@ -515,6 +548,7 @@ for d in plan:
     statuses = Counter()
     types = Counter()
     skipped = []
+    started = time.time()
     with open(d["file"], "w", encoding="utf-8") as f:
         for row in stream(d, skipped):
             # MariaDB returns JSON_ARRAYAGG as text (or NULL if no row)
@@ -523,7 +557,7 @@ for d in plan:
                 try:
                     row[k] = unhex_field(k, json.loads(row[k]) if row[k] else [])
                 except (TypeError, ValueError, AttributeError) as e:
-                    print(f"  [WARN] {d['code']} {row['tq_id']}: field {k} unreadable, left empty ({e})")
+                    log(f"[WARNING] {d['code']} {row['tq_id']}: field {k} unreadable, left empty ({e})")
                     row[k] = []
                     bad += 1
             # Links from both directions gathered, without duplicates
@@ -564,25 +598,29 @@ for d in plan:
             statuses[row["status_name"]] += 1
             types[row["type_name"]] += 1
             if n % 100000 == 0:
-                print(f"  {n} / {d['count']} objects", flush=True)
+                log(f"[INFO] {n} / {d['count']} objects" + progress(n, d["count"] - n, started, "objects"))
 
     # Summary of the type
-    print(f"Export done: {n} objects in {d['file']}")
+    log(f"[INFO] Export done: {n} objects in {d['file']}")
     if not TEST_LIMIT:
-        print("Check: " + ("OK" if n == d["count"] else f"MISMATCH (expected {d['count']})"))
+        if n == d["count"]:
+            log("[INFO] Check: OK")
+        else:
+            log(f"[WARNING] Check: MISMATCH (expected {d['count']})")
     if bad:
-        print(f"WARNING: {bad} unreadable fields, see the [WARN] lines above")
+        log(f"[WARNING] {bad} unreadable fields, see the [WARNING] lines above")
     if skipped:
-        print(f"ERRORS: {len(skipped)} objects skipped, ThreatQ ids: " + ", ".join(str(i) for i in skipped))
-    print(f"With sources: {with_src} | attributes: {with_attr} | descriptions: {with_desc} | "
-          f"links: {with_links} | TLP attribute: {with_tlp_attr}")
+        log(f"[ERROR] {len(skipped)} objects skipped, ThreatQ ids: " + ", ".join(str(i) for i in skipped))
+    log(f"[INFO] With sources: {with_src} | attributes: {with_attr} | descriptions: {with_desc} | "
+        f"links: {with_links} | TLP attribute: {with_tlp_attr}")
     if d["types"]:
-        print("Breakdown by type: " + ", ".join(f"{k} {v}" for v, k in types.most_common()))
+        log("[INFO] Breakdown by type: " + ", ".join(f"{k} {v}" for v, k in types.most_common()))
     if d["statuses"]:
-        print("Breakdown by status: " + ", ".join(f"{k} {v}" for v, k in statuses.most_common()))
-    print("Links by linked object type: " + (", ".join(f"{v} {k}" for v, k in linked.most_common()) or "none"))
+        log("[INFO] Breakdown by status: " + ", ".join(f"{k} {v}" for v, k in statuses.most_common()))
+    log("[INFO] Links by linked object type: "
+        + (", ".join(f"{v} {k}" for v, k in linked.most_common()) or "none"))
     for code in sorted(set(named) | set(unnamed)):
-        print(f"Links {code} with name: {named[code]} | without name: {unnamed[code]}")
+        log(f"[INFO] Links {code} with name: {named[code]} | without name: {unnamed[code]}")
     summary.append((d["code"], d["file"], n, d["count"]))
     total_bad += bad
     total_skipped += len(skipped)
@@ -590,13 +628,13 @@ for d in plan:
 conn.close()
 
 # 4. Global summary
-print("\nGlobal summary:")
+log("[INFO] Global summary:")
 for code, file, n, expected in summary:
     state = "test" if TEST_LIMIT else ("OK" if n == expected else f"MISMATCH (expected {expected})")
-    print(f"  {code:<24} {n:>9}  {state:<10} {file}")
+    log(("[WARNING]" if state.startswith("MISMATCH") else "[INFO]") + f"   {code:<24} {n:>9}  {state:<10} {file}")
 if TEST_LIMIT:
-    print("(TEST export: set TEST_LIMIT = 0 for the full export)")
+    log("[INFO] TEST export: run without --test-limit for the full export")
 if total_bad:
-    print(f"WARNING: {total_bad} unreadable fields in total")
+    log(f"[WARNING] {total_bad} unreadable fields in total")
 if total_skipped:
-    print(f"ERRORS: {total_skipped} objects skipped in total, see the ERRORS line of each type")
+    log(f"[ERROR] {total_skipped} objects skipped in total, see the [ERROR] lines of each type")

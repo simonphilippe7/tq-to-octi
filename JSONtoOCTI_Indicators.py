@@ -2,25 +2,90 @@
 # Ingests the ThreatQ indicators into OpenCTI, from JSON/<FILE_PREFIX>_indicators*.jsonl (TQtoJSON_Indicators.py).
 # 1 line = 1 indicator: indicator + observable (based-on), indicates -> malware / intrusion set,
 # IP located-at -> country. The Expired indicators (<FILE_PREFIX>_indicators_expired.jsonl) are imported as revoked.
-# DRY_RUN = True: objects built, nothing sent. Deterministic IDs: a rerun creates no duplicate.
-# Resume after a crash: START_LINE = second-to-last "Line N" displayed (back to 0 at each file change).
+# Mode: DRY_RUN in config.py (True as delivered = dry run: objects built, nothing sent).
+# --import / --dry-run override it for one run.
+# Deterministic IDs: a rerun creates no duplicate.
+# Resume a run that stopped before the end: --start-line N, N = second-to-last "Line N" displayed
+# (back to 0 at each file change).
+# Settings (OpenCTI, prefix, folders): config.py. Run options: on the command line (--help).
+# Output lines: HH:MM:SS  [INFO|WARNING|ERROR|STOP]  message. Repeated messages (unsupported type, attribute
+# ignored): the first REPEAT_EXAMPLES of each kind are logged, the total is given in the summary.
 #
-# Run: python3 JSONtoOCTI_Indicators.py (output also written to OUTPUTS/) 
+# Run: python3 JSONtoOCTI_Indicators.py [--dry-run | --import] [--expired] [--start-line N] [--batch-size N]
+#      (output also written to OUTPUTS/)
 # Requirements: pip install "pycti==<exact instance version>" stix2 python-dateutil
 
+import argparse
 import json
 import logging
 import os
 import sys
 import time
 from collections import Counter
-from datetime import timezone
+from datetime import datetime, timezone
 from random import shuffle
 from urllib.parse import urlparse
 
-import stix2
-from dateutil.parser import parse
-from pycti import (
+
+def log(msg):
+    """One output line: time, then the label ([INFO], [WARNING], [ERROR] or [STOP]) given in msg."""
+    print(time.strftime("%H:%M:%S") + "  " + msg, flush=True)
+
+
+def stop(msg):
+    """Logs a [STOP] line and ends the script (exit code 1)."""
+    log("[STOP] " + msg)
+    sys.exit(1)
+
+
+def progress(done, remaining, started, unit="lines"):
+    """Rate and estimated time left, e.g. " (850 lines/s, ~45 min left)". Empty during the first second."""
+    elapsed = time.time() - started
+    if done <= 0 or elapsed < 1:
+        return ""
+    rate = done / elapsed
+    left = int(max(remaining, 0) / rate)
+    if left >= 3600:
+        eta = f"{left // 3600} h {left % 3600 // 60:02d} min"
+    elif left >= 60:
+        eta = f"{left // 60} min"
+    else:
+        eta = f"{left} s"
+    return f" ({rate:.1f} {unit}/s, ~{eta} left)" if rate < 10 else f" ({rate:.0f} {unit}/s, ~{eta} left)"
+
+
+# Run options (python3 JSONtoOCTI_Indicators.py --help), read first: --help needs neither config.py nor pycti
+parser = argparse.ArgumentParser(description="Ingests the ThreatQ indicators into OpenCTI.")
+mode_group = parser.add_mutually_exclusive_group()
+mode_group.add_argument("--dry-run", dest="dry_run", action="store_true",
+                        help="dry run for this run: build the objects and display the summary, send nothing. "
+                             "The mode is normally set by DRY_RUN in config.py (True as delivered): this option "
+                             "overrides it")
+mode_group.add_argument("--import", dest="dry_run", action="store_false",
+                        help="real import into OpenCTI for this run. The mode is normally set by DRY_RUN in "
+                             "config.py (True as delivered): this option overrides it")
+parser.set_defaults(dry_run=None)   # neither option: DRY_RUN of config.py
+parser.add_argument("--expired", action="store_true",
+                    help="read <FILE_PREFIX>_indicators_expired.jsonl (Expired indicators, imported as revoked) "
+                         "instead of <FILE_PREFIX>_indicators.jsonl")
+parser.add_argument("--start-line", type=int, default=0, metavar="N",
+                    help="resume a run that stopped before the end: N = second-to-last 'Line N' displayed. "
+                         "Default 0")
+parser.add_argument("--batch-size", type=int, default=None, metavar="N",
+                    help="distinct STIX objects per bundle. Default: BATCH_SIZE of config.py")
+args = parser.parse_args()
+
+# Settings shared by all the scripts: config.py, in the scripts folder
+# No __pycache__ folder: config.py is not compiled to disk (the compiled copy would hold its secrets)
+sys.dont_write_bytecode = True
+try:
+    import config  # noqa: E402
+except ImportError:
+    stop("config.py not found: put it in the scripts folder, then fill it in (see the README)")
+
+import stix2  # noqa: E402
+from dateutil.parser import parse  # noqa: E402
+from pycti import (  # noqa: E402
     Identity,
     Indicator,
     IntrusionSet,
@@ -33,32 +98,29 @@ from pycti import (
 )
 
 try:  # OpenCTI-specific User-Agent observable (missing from older pycti versions)
-    from pycti import CustomObservableUserAgent
+    from pycti import CustomObservableUserAgent  # noqa: E402
 except ImportError:
     CustomObservableUserAgent = None
 
-# Mode: True = objects built and summary displayed, nothing sent. False = import
-DRY_RUN = True
+DRY_RUN = config.DRY_RUN if args.dry_run is None else args.dry_run
+START_LINE = args.start_line
+BATCH_SIZE = args.batch_size or config.BATCH_SIZE   # distinct STIX objects per bundle (a repeated object counts once)
 
-# OpenCTI connection (same values in the 3 JSONtoOCTI_*.py scripts)
-# author_name: organization name, used as
-#   - author (created_by) of the indicators and observables without ThreatQ source
-#     (otherwise the author is the first ThreatQ source of the indicator)
-#   - name of the connector in OpenCTI: "<author_name> ThreatQ Import"
-# Same value in the 3 JSONtoOCTI_*.py scripts: all the imported objects share one author and one connector
-author_name = "CHANGEME"
-url = "CHANGEME"
-token = "CHANGEME"           # API token of a dedicated user
-connector_id = "CHANGEME"    # unique UUID: python3 -c "import uuid; print(uuid.uuid4())"
+# OpenCTI connection (config.py)
+# author_name: author (created_by) of the indicators and observables without ThreatQ source (otherwise the author is
+# the first ThreatQ source of the indicator), and connector name "<author_name> ThreatQ Import"
+author_name = config.AUTHOR_NAME
+url = config.OPENCTI_URL
+token = config.OPENCTI_TOKEN
+connector_id = config.CONNECTOR_ID
+SSL_VERIFY = getattr(config, "OPENCTI_SSL_VERIFY", True)   # False: certificate of OpenCTI not checked
 
-# Files and folders (run from the project folder)
-FILE_PREFIX = "CHANGEME"     # same value in all the scripts
-JSON_DIR = "JSON"            # JSON Lines files
-OUTPUT_DIR = "OUTPUTS"       # log of each run, created if missing
-LOG_TO_FILE = True           # False: no log file
-path = os.path.join(JSON_DIR, FILE_PREFIX + "_indicators.jsonl")  # Expired: FILE_PREFIX + "_indicators_expired.jsonl"
-
-START_LINE = 0               # resume after a crash: second-to-last "Line N" displayed
+# Files and folders (config.py, run from the project folder)
+FILE_PREFIX = config.FILE_PREFIX
+JSON_DIR = config.JSON_DIR
+OUTPUT_DIR = config.OUTPUT_DIR
+LOG_TO_FILE = config.LOG_TO_FILE
+path = os.path.join(JSON_DIR, FILE_PREFIX + ("_indicators_expired.jsonl" if args.expired else "_indicators.jsonl"))
 
 # Import scope
 #   "main"         = observables
@@ -70,7 +132,6 @@ START_LINE = 0               # resume after a crash: second-to-last "Line N" dis
 # Optional: "city", "asn", "sighting"
 import_tags = ["main", "indicator", "relationship", "actor", "malware", "country"]
 
-BATCH_SIZE = 1000          # distinct STIX objects per bundle (an object repeated in the batch counts once)
 SCORE_FACTOR = 10          # ThreatQ score 0-10 -> OpenCTI 0-100
 SCORE_ZERO_IS_EMPTY = True # True: score 0 = no score sent, OpenCTI applies its default score
                            # False: score 0 sent (risk of immediate revocation by the decay)
@@ -82,7 +143,8 @@ MAX_ADVERSARIES = 4        # beyond N intrusion sets on an indicator, no link to
                            # (context of a report copied onto each indicator). 0 = no limit
 MAX_RETRIES = 8            # attempts per bundle on error (504, network drop...)
 RETRY_WAIT = 30            # wait in seconds: 30, 60, 90... (capped at 300), about 18 min in total
-PROGRESS_EVERY = 1000      # one progress line every N lines
+PROGRESS_EVERY = 1000      # one progress line every N lines, with the rate and the estimated time left
+REPEAT_EXAMPLES = 5        # repeated messages (unsupported type, attribute ignored): first N logged per kind
 DATE_FMT = "%Y-%m-%dT%H:%M:%SZ"
 
 # ThreatQ types -> (STIX class, OpenCTI type, pattern path, STIX property that receives the value)
@@ -123,13 +185,11 @@ LABEL_ATTRIBUTES = {
 # Countries: attributes read (IP only) and ignored values
 COUNTRY_ATTRIBUTES = ("Location Country", "Country")
 COUNTRY_SKIP = {"none", "unknown", "n/a", "-"}
-# Countries spelled in several ways: {"ThreatQ name": "name in OpenCTI"}
-COUNTRY_RENAME = {}
+# Countries spelled in several ways: config.py
+COUNTRY_RENAME = config.COUNTRY_RENAME
 
-# Adversaries spelled in several ways: {"ThreatQ name": "name kept"}, same list in JSONtoOCTI_Objects.py
-ADVERSARY_RENAME = {
-    # "APT 29": "APT29",
-}
+# Adversaries spelled in several ways: config.py (shared with JSONtoOCTI_Objects.py)
+ADVERSARY_RENAME = config.ADVERSARY_RENAME
 
 # ThreatQ TLP -> STIX marking, DEFAULT_TLP if missing
 # Priority: the TLP attribute of the indicator, then the TLP of the sources
@@ -169,8 +229,16 @@ DEFAULT_STATUS_POLICY = "no_detection"   # missing or unknown status
 
 # Utilities
 
-def log(msg):
-    print(time.strftime("%H:%M:%S") + "  " + msg, flush=True)
+repeats = Counter()   # repeated messages, by kind: the first REPEAT_EXAMPLES are logged, the total in the summary
+
+
+def log_repeated(kind_key, msg):
+    """Logs a repeated message: the first REPEAT_EXAMPLES of its kind only, every one is counted."""
+    repeats[kind_key] += 1
+    if repeats[kind_key] < REPEAT_EXAMPLES:
+        log(msg)
+    elif repeats[kind_key] == REPEAT_EXAMPLES:
+        log(msg + " (next ones of this kind: counted, not logged, total in the summary)")
 
 
 # Copy of the terminal output (stdout and stderr) in <OUTPUT_DIR>/<script name>_<YYYYMMDD_HHMMSS>.log
@@ -214,7 +282,7 @@ def start_log_file():
 
 LOG_FILE = start_log_file() if LOG_TO_FILE else None
 if LOG_FILE:
-    log("Log file: " + LOG_FILE)
+    log("[INFO] Log file: " + LOG_FILE)
 
 
 stats = Counter()   # counters displayed in the final summary
@@ -224,8 +292,14 @@ author_ids = set()         # STIX IDs of the authors (first source of each line)
 
 
 def to_utc(value):
-    """ThreatQ date -> UTC datetime without timezone (avoids comparing dates with and without timezone)."""
-    d = parse(str(value))
+    """ThreatQ date -> UTC datetime without timezone (avoids comparing dates with and without timezone).
+    ISO dates (written by the extraction) are read by fromisoformat, fast. Other formats (free text attributes
+    such as First Seen): dateutil, slower."""
+    s = str(value)
+    try:
+        d = datetime.fromisoformat(s)
+    except ValueError:
+        d = parse(s)
     if d.tzinfo is not None:
         d = d.astimezone(timezone.utc).replace(tzinfo=None)
     return d
@@ -301,7 +375,7 @@ def process_line(data):
 
     # Unsupported type: the whole line is ignored
     if ioc_type not in TYPES and ioc_type not in HASHES:
-        log(f"[ERROR] Unsupported type: {ioc_type} ({value})")
+        log_repeated(f"unsupported type {ioc_type} (lines ignored)", f"[ERROR] Unsupported type: {ioc_type} ({value})")
         return [], []
 
     if marking is not src_marking:
@@ -414,7 +488,8 @@ def process_line(data):
                 adversary_names.append(val)
 
         except Exception as e:
-            log(f"[WARN] Attribute ignored for {value} ({name} = {val}): {e}")
+            log_repeated(f"attribute {name} ignored (unreadable value)",
+                         f"[WARNING] Attribute ignored for {value} ({name} = {val}): {e}")
 
     # Intrusion sets: "adversaries" field + "Actor" attribute, after ADVERSARY_RENAME, without duplicates
     # Beyond MAX_ADVERSARIES: no intrusion set nor link for this indicator
@@ -575,11 +650,20 @@ def process_line(data):
 
 # Connection to OpenCTI and connector registration (not in DRY_RUN)
 
+def connect():
+    """OpenCTI client. OPENCTI_SSL_VERIFY = False: one warning here instead of one per request."""
+    if not SSL_VERIFY:
+        import urllib3
+        urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+        log("[WARNING] OPENCTI_SSL_VERIFY = False in config.py: the certificate of OpenCTI is not checked")
+    return OpenCTIApiClient(url=url, token=token, ssl_verify=SSL_VERIFY)
+
+
 client = None
 if not DRY_RUN:
-    client = OpenCTIApiClient(url=url, token=token, ssl_verify=True)
+    client = connect()
     if not hasattr(client, "send_bundle_to_api"):
-        sys.exit("[FATAL] This pycti version has no send_bundle_to_api: install the exact instance version.")
+        stop("This pycti version has no send_bundle_to_api: install the exact instance version.")
     connector = OpenCTIConnector(
         connector_id=connector_id,
         connector_name=author_name + " ThreatQ Import",
@@ -610,11 +694,11 @@ def send_with_retry(bundle):
             if attempt == MAX_RETRIES:
                 raise RuntimeError(
                     f"Sending failed after {MAX_RETRIES} attempts. "
-                    "Resume with START_LINE = second-to-last 'Line N' displayed."
+                    "Resume with --start-line N, N = second-to-last 'Line N' displayed."
                 ) from e
             wait = min(RETRY_WAIT * attempt, 300)
             msg = " ".join(str(e).split())[:120]
-            log(f"[WARN] Sending failed (attempt {attempt}/{MAX_RETRIES}): {msg} -> retrying in {wait} s")
+            log(f"[WARNING] Sending failed (attempt {attempt}/{MAX_RETRIES}): {msg} -> retrying in {wait} s")
             time.sleep(wait)
 
 
@@ -661,6 +745,7 @@ skipped = 0
 errors = 0
 sent = 0
 statuses = Counter()   # ThreatQ statuses read, to check the file scope
+started = time.time()
 
 with open(path, "r", encoding="utf-8") as f:
     for current_line, line in enumerate(f):
@@ -668,7 +753,8 @@ with open(path, "r", encoding="utf-8") as f:
         if current_line < START_LINE:
             continue
         if current_line % PROGRESS_EVERY == 0:
-            log(f"[INFO] Line {current_line} / {total_lines}")
+            log(f"[INFO] Line {current_line} / {total_lines}"
+                + progress(current_line - START_LINE, total_lines - current_line, started))
         line = line.strip()
         if not line:
             continue
@@ -711,3 +797,7 @@ for s, k in statuses.most_common():
     log(f"[INFO]   {k:>9}  {s} -> {STATUS_POLICY.get(s, DEFAULT_STATUS_POLICY)}")
 for k, v in stats.items():
     log(f"[INFO] {k}: {v}")
+if repeats:
+    log(f"[WARNING] Repeated messages (only the first {REPEAT_EXAMPLES} of each kind were logged):")
+    for k, v in repeats.most_common():
+        log(f"[WARNING]   {v:>9}  {k}")

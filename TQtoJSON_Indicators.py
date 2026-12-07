@@ -2,50 +2,85 @@
 # Exports the ThreatQ indicators (MariaDB) to JSON Lines, read by JSONtoOCTI_Indicators.py.
 # 1 line = 1 non-deleted indicator, with its type, status, score, sources, attributes, tags, adversaries and malwares.
 # An unreadable indicator is logged and skipped, the export goes on.
+# Settings (database, prefix, folders, source filter): config.py. Run options: on the command line (--help).
+# Output lines: HH:MM:SS  [INFO|WARNING|ERROR|STOP]  message.
 #
-# Run: python3 TQtoJSON_Indicators.py (output also written to OUTPUTS/)
+# Run: python3 TQtoJSON_Indicators.py [--expired] [--test-limit N] (output also written to OUTPUTS/)
 # Requirements: pip install pymysql
 
+import argparse
+import datetime
+import decimal
 import json
 import os
 import sys
-import decimal
-import datetime
 import time
 from collections import Counter
 
-import pymysql
-import pymysql.cursors
 
-DB = dict(
-    host="127.0.0.1",
-    port=3306,
-    user="CHANGEME",
-    password="CHANGEME",
-    database="CHANGEME",
-    charset="utf8mb4",
-)
+def log(msg):
+    """One output line: time, then the label ([INFO], [WARNING], [ERROR] or [STOP]) given in msg."""
+    print(time.strftime("%H:%M:%S") + "  " + msg, flush=True)
 
-# Prefix of the output files (same value in all the scripts)
-FILE_PREFIX = "CHANGEME"
 
-# 0 = full export, x = test limit
-TEST_LIMIT = 0
+def stop(msg):
+    """Logs a [STOP] line and ends the script (exit code 1)."""
+    log("[STOP] " + msg)
+    sys.exit(1)
 
-# False = non-revoked indicators -> <FILE_PREFIX>_indicators.jsonl
-# True  = Expired indicators only -> <FILE_PREFIX>_indicators_expired.jsonl
-EXPORT_EXPIRED = False
 
-# ThreatQ source names: only the indicators having one of these sources are exported, with the content of
-# these sources only. [] = no filter
-SOURCE_FILTER = []
+def progress(done, remaining, started, unit="lines"):
+    """Rate and estimated time left, e.g. " (850 lines/s, ~45 min left)". Empty during the first second."""
+    elapsed = time.time() - started
+    if done <= 0 or elapsed < 1:
+        return ""
+    rate = done / elapsed
+    left = int(max(remaining, 0) / rate)
+    if left >= 3600:
+        eta = f"{left // 3600} h {left % 3600 // 60:02d} min"
+    elif left >= 60:
+        eta = f"{left // 60} min"
+    else:
+        eta = f"{left} s"
+    return f" ({rate:.1f} {unit}/s, ~{eta} left)" if rate < 10 else f" ({rate:.0f} {unit}/s, ~{eta} left)"
 
-# Folders of the output files and of the logs (created if missing)
-JSON_DIR = "JSON"
-OUTPUT_DIR = "OUTPUTS"
 
-# True: terminal output also written to <OUTPUT_DIR>/<script name>_<YYYYMMDD_HHMMSS>.log
-LOG_TO_FILE = True
+# Run options (python3 TQtoJSON_Indicators.py --help), read first: --help needs neither config.py nor PyMySQL
+parser = argparse.ArgumentParser(description="Exports the ThreatQ indicators to JSON Lines.")
+parser.add_argument("--expired", action="store_true",
+                    help="export the Expired indicators only, to <FILE_PREFIX>_indicators_expired.jsonl "
+                         "(default: the non-revoked indicators, to <FILE_PREFIX>_indicators.jsonl)")
+parser.add_argument("--test-limit", type=int, default=0, metavar="N",
+                    help="export the first N indicators only (test). Default 0 = everything")
+args = parser.parse_args()
+
+# Settings shared by all the scripts: config.py, in the scripts folder
+# No __pycache__ folder: config.py is not compiled to disk (the compiled copy would hold its secrets)
+sys.dont_write_bytecode = True
+try:
+    import config  # noqa: E402
+except ImportError:
+    stop("config.py not found: put it in the scripts folder, then fill it in (see the README)")
+import pymysql  # noqa: E402
+import pymysql.cursors  # noqa: E402
+
+DB = dict(config.DB, charset="utf8mb4")
+FILE_PREFIX = config.FILE_PREFIX
+JSON_DIR = config.JSON_DIR          # output files, created if missing
+OUTPUT_DIR = config.OUTPUT_DIR      # logs, created if missing
+LOG_TO_FILE = config.LOG_TO_FILE    # True: terminal output also written to <OUTPUT_DIR>/<script name>_<YYYYMMDD_HHMMSS>.log
+
+TEST_LIMIT = args.test_limit        # 0 = full export, x = test limit
+EXPORT_EXPIRED = args.expired       # True = Expired indicators only
+
+# Source filter (config.py, "indicator" key): only the indicators having one of these ThreatQ sources are exported,
+# with the content of these sources only. No "indicator" key = no filter
+SOURCE_FILTER = getattr(config, "SOURCE_FILTER", {})
+if not isinstance(SOURCE_FILTER, dict):
+    stop('SOURCE_FILTER in config.py must be a dictionary, e.g. {"indicator": ["<ThreatQ source name>"]}')
+SOURCE_FILTER = SOURCE_FILTER.get("indicator") or []
+if isinstance(SOURCE_FILTER, str):
+    SOURCE_FILTER = [SOURCE_FILTER]
 
 # Output file
 OUT = os.path.join(JSON_DIR, FILE_PREFIX + ("_indicators_expired.jsonl" if EXPORT_EXPIRED else "_indicators.jsonl"))
@@ -132,7 +167,7 @@ LEFT JOIN indicator_types ty ON ty.id = i.type_id
 LEFT JOIN indicator_statuses st ON st.id = i.status_id
 LEFT JOIN indicator_scores sc ON sc.indicator_id = i.id
 WHERE i.deleted_at IS NULL
-  /*FILTRE_EXPIRES*/
+  /*STATUS_SCOPE*/
   /*AFTER_ID*/
 ORDER BY i.id
 """
@@ -213,9 +248,9 @@ def stream(skipped):
                           "WHERE i.deleted_at IS NULL " + SCOPE + " AND i.id > %s", [last_id])
                 failed = c.fetchone()[0]
             if failed is None:
-                print(f"  [ERROR] read error after ThreatQ id {last_id}: {type(e).__name__}: {e}")
+                log(f"[ERROR] read error after ThreatQ id {last_id}: {type(e).__name__}: {e}")
                 return
-            print(f"  [ERROR] indicator {failed}: skipped (read error {type(e).__name__}: {e})", flush=True)
+            log(f"[ERROR] indicator {failed}: skipped (read error {type(e).__name__}: {e})")
             skipped.append(failed)
             last_id = failed
 
@@ -258,7 +293,7 @@ def start_log_file():
 
 LOG_FILE = start_log_file() if LOG_TO_FILE else None
 if LOG_FILE:
-    print("Log file: " + LOG_FILE)
+    log("[INFO] Log file: " + LOG_FILE)
 
 conn = pymysql.connect(**DB)
 
@@ -273,9 +308,8 @@ with conn.cursor() as c:
     present = set((r[0], r[1]) for r in c.fetchall())
 missing = [f"{t}.{col}" for t, cols in REQUIRED.items() for col in cols if (t, col) not in present]
 if missing:
-    sys.exit("[STOP] Missing columns: " + ", ".join(missing)
-             + "\n       Fix the SQL query before running again.")
-print("Columns checked: OK")
+    stop("Missing columns: " + ", ".join(missing) + ". Fix the SQL query before running again.")
+log("[INFO] Columns checked: OK")
 
 # SOURCE_FILTER: source names -> ids, conditions added to the query
 SCOPE = STATUS_FILTER
@@ -291,11 +325,12 @@ if names:
         extra = set((r[0], r[1]) for r in c.fetchall())
     lost = [x for x in names if x.lower() not in {nm.lower() for _, nm in found}]
     if lost:
-        sys.exit("[STOP] SOURCE_FILTER: sources not found in the sources table: " + ", ".join(lost))
+        stop("SOURCE_FILTER indicator: sources not found in the sources table: " + ", ".join(lost))
     if not {("indicator_attributes", "id"), ("indicator_attribute_sources", "indicator_attribute_id"),
             ("indicator_attribute_sources", "source_id")} <= extra:
-        sys.exit("[STOP] SOURCE_FILTER: no indicator_attribute_sources table (indicator_attribute_id, source_id): "
-                 "the source of the attribute values is unknown. Set SOURCE_FILTER = [] or adapt the script.")
+        stop("SOURCE_FILTER indicator: no indicator_attribute_sources table (indicator_attribute_id, source_id): "
+             "the source of the attribute values is unknown. Remove the \"indicator\" key from SOURCE_FILTER "
+             "in config.py, or adapt the script.")
     ids = ",".join(str(i) for i, _ in sorted(found))
     xs_alive = " AND xs.deleted_at IS NULL" if ("indicator_attribute_sources", "deleted_at") in extra else ""
     SCOPE += (" AND EXISTS (SELECT 1 FROM indicator_sources fx WHERE fx.indicator_id = i.id"
@@ -312,7 +347,7 @@ if names:
             " LEFT JOIN tlp tl ON tl.id = COALESCE(xs.tlp_id, s.default_tlp_id)"
             f" WHERE ia.indicator_id = i.id AND ia.deleted_at IS NULL{xs_alive}"
             f" AND xs.source_id IN ({ids})) AS content_tlps")
-    print("Source filter: " + ", ".join(f"{nm} (id {i})" for i, nm in sorted(found)))
+    log("[INFO] Source filter indicator: " + ", ".join(f"{nm} (id {i})" for i, nm in sorted(found)))
 
 # 1. Session settings: no 1 MB limit on JSON_ARRAYAGG, no timeout on a long read
 with conn.cursor() as c:
@@ -327,13 +362,13 @@ with conn.cursor() as c:
         "WHERE i.deleted_at IS NULL " + SCOPE
     )
     expected = c.fetchone()[0]
-sql = SQL.replace("/*FILTRE_EXPIRES*/", SCOPE)
+sql = SQL.replace("/*STATUS_SCOPE*/", SCOPE)
 for k, v in SQL_PARTS.items():
     sql = sql.replace(k, v)
 sql += f" LIMIT {int(TEST_LIMIT)}" if TEST_LIMIT else ""
-print("Scope: " + ("Expired ONLY" if EXPORT_EXPIRED else "NON-revoked (Active, Indirect, Review)")
-      + (" | only sources: " + ", ".join(names) if names else "") + " -> " + OUT)
-print(f"{expected} non-deleted indicators to export")
+log("[INFO] Scope: " + ("Expired ONLY" if EXPORT_EXPIRED else "NON-revoked (Active, Indirect, Review)")
+    + (" | only sources: " + ", ".join(names) if names else "") + " -> " + OUT)
+log(f"[INFO] {expected} non-deleted indicators to export")
 
 # 3. Export: 1 JSON line per indicator
 os.makedirs(JSON_DIR, exist_ok=True)
@@ -346,6 +381,7 @@ with_mw = 0
 with_mw_attr = 0
 with_tlp_attr = 0
 skipped = []
+started = time.time()
 with open(OUT, "w", encoding="utf-8") as f:
     for row in stream(skipped):
         # MariaDB returns JSON_ARRAYAGG as text (or NULL if no row)
@@ -353,7 +389,7 @@ with open(OUT, "w", encoding="utf-8") as f:
             try:
                 row[k] = unhex_field(k, json.loads(row[k]) if row[k] else [])
             except (TypeError, ValueError, AttributeError) as e:
-                print(f"  [WARN] indicator {row['tq_id']}: field {k} unreadable, left empty ({e})")
+                log(f"[WARNING] indicator {row['tq_id']}: field {k} unreadable, left empty ({e})")
                 row[k] = []
                 bad += 1
         # SOURCE_FILTER: TLP of the attribute values kept (field missing without filter)
@@ -361,7 +397,7 @@ with open(OUT, "w", encoding="utf-8") as f:
         try:
             content_tlps = [x for x in json.loads(raw) if x] if raw else []
         except (TypeError, ValueError) as e:
-            print(f"  [WARN] indicator {row['tq_id']}: field content_tlps unreadable, left empty ({e})")
+            log(f"[WARNING] indicator {row['tq_id']}: field content_tlps unreadable, left empty ({e})")
             content_tlps = []
             bad += 1
         # TLP: the most restrictive of the sources (and of the attribute values kept)
@@ -383,31 +419,36 @@ with open(OUT, "w", encoding="utf-8") as f:
         if row["tlp_attribute"]:
             with_tlp_attr += 1
         if n % 100000 == 0:
-            print(f"  {n} / {expected} indicators", flush=True)
+            log(f"[INFO] {n} / {expected} indicators" + progress(n, expected - n, started, "indicators"))
 
 conn.close()
 
 # 4. Summary
-print(f"Export done: {n} indicators in {OUT}")
+log(f"[INFO] Export done: {n} indicators in {OUT}")
 if TEST_LIMIT:
-    print("(TEST export: set TEST_LIMIT = 0 for the full export)")
+    log("[INFO] TEST export: run without --test-limit for the full export")
+elif n == expected:
+    log("[INFO] Check: OK")
 else:
-    print("Check: " + ("OK" if n == expected else f"MISMATCH (expected {expected})"))
+    log(f"[WARNING] Check: MISMATCH (expected {expected})")
 if bad:
-    print(f"WARNING: {bad} unreadable fields, see the [WARN] lines above")
+    log(f"[WARNING] {bad} unreadable fields, see the [WARNING] lines above")
 if skipped:
-    print(f"ERRORS: {len(skipped)} indicators skipped, ThreatQ ids: " + ", ".join(str(i) for i in skipped))
+    log(f"[ERROR] {len(skipped)} indicators skipped, ThreatQ ids: " + ", ".join(str(i) for i in skipped))
 
 # Scope check: only Expired in one export, none in the other
-hors_perimetre = (n - statuses.get("Expired", 0)) if EXPORT_EXPIRED else statuses.get("Expired", 0)
-print("Scope check: " + ("OK" if hors_perimetre == 0 else f"MISMATCH ({hors_perimetre} lines out of scope)"))
-print(f"Indicators linked to at least 1 adversary: {with_adv}")
-print(f"Indicators linked to at least 1 malware object (malware table): {with_mw}")
-print(f"Indicators with Malware Family or Bot Name (future labels): {with_mw_attr}")
-print(f"Indicators with a TLP attribute: {with_tlp_attr}")
-print("Breakdown by status (see STATUS_POLICY in JSONtoOCTI_Indicators.py):")
+out_of_scope = (n - statuses.get("Expired", 0)) if EXPORT_EXPIRED else statuses.get("Expired", 0)
+if out_of_scope == 0:
+    log("[INFO] Scope check: OK")
+else:
+    log(f"[WARNING] Scope check: MISMATCH ({out_of_scope} lines out of scope)")
+log(f"[INFO] Indicators linked to at least 1 adversary: {with_adv}")
+log(f"[INFO] Indicators linked to at least 1 malware object (malware table): {with_mw}")
+log(f"[INFO] Indicators with Malware Family or Bot Name (future labels): {with_mw_attr}")
+log(f"[INFO] Indicators with a TLP attribute: {with_tlp_attr}")
+log("[INFO] Breakdown by status (see STATUS_POLICY in JSONtoOCTI_Indicators.py):")
 for s, k in statuses.most_common():
-    print(f"  {k:>9}  {s}")
-print("Breakdown by type (to be reflected in TYPES / HASHES of JSONtoOCTI_Indicators.py):")
+    log(f"[INFO]   {k:>9}  {s}")
+log("[INFO] Breakdown by type (to be reflected in TYPES / HASHES of JSONtoOCTI_Indicators.py):")
 for t, k in types.most_common():
-    print(f"  {k:>9}  {t}")
+    log(f"[INFO]   {k:>9}  {t}")
