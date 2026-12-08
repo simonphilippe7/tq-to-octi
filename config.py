@@ -3,8 +3,7 @@
 # Run options (dry run, import, resume line, test limit...) are passed on the command line:
 #   python3 <script>.py --help
 
-# ThreatQ database (TQtoJSON_*.py)
-# Local copy in Docker (see the README): host "127.0.0.1", port 3306, user "root"
+# Connection settings of the ThreatQ MariaDB database, or of a copy of it (TQtoJSON_*.py)
 DB = dict(
     host="127.0.0.1",
     port=3306,

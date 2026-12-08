@@ -68,7 +68,7 @@ TQtoOCTI/
 
 ## Pré-requis
 
-**Machine d'extraction** (`TQtoJSON_*.py`) : accède à la base ThreatQ, ou à une copie locale (voir [Facultatif : travailler sans accès à la base ThreatQ](#facultatif--travailler-sans-accès-à-la-base-threatq)).
+**Machine d'extraction** (`TQtoJSON_*.py`) : accède à la base ThreatQ, ou à une copie de celle-ci (voir [Facultatif : travailler sans accès à la base ThreatQ](#facultatif--travailler-sans-accès-à-la-base-threatq)).
 
 - Python 3.6 ou plus récent, et PyMySQL : `python3 -m pip install --user "PyMySQL==1.0.2"` (dernière version compatible avec Python 3.6 ; à partir de Python 3.7, une version récente convient).
   - Sans accès internet : `pip3 download "PyMySQL==1.0.2" --no-deps -d wheels` sur une autre machine, copier le `.whl`, puis `python3 -m pip install --user PyMySQL-1.0.2-py3-none-any.whl`.
@@ -86,7 +86,7 @@ TQtoOCTI/
 
 ## Facultatif : travailler sans accès à la base ThreatQ
 
-L'administrateur ThreatQ exporte la base dans un fichier SQL, chargé dans un MariaDB local sous Docker. Les scripts d'extraction lisent alors cette copie, le reste ne change pas.
+L'administrateur ThreatQ exporte la base dans un fichier SQL, chargé ensuite dans n'importe quel serveur MariaDB (10.5 ou plus) accessible depuis la machine d'extraction : installation locale, machine virtuelle, serveur de base de données existant... Les scripts d'extraction lisent alors cette copie, le reste ne change pas. Docker est utilisé ci-dessous à titre d'exemple, comme une solution simple parmi d'autres.
 
 **Export** (sur le serveur ThreatQ ; `mysqldump` si `mariadb-dump` n'existe pas) :
 
@@ -96,7 +96,9 @@ mariadb-dump -u <utilisateur> -p --single-transaction <base> | gzip > threatq_du
 
 `--single-transaction` ne verrouille pas les tables : ThreatQ continue de tourner. Demander aussi le nom de la base, le résultat de `SELECT VERSION();` et, si les pièces jointes sont migrées (étape 9), une copie du dossier de stockage des pièces jointes.
 
-**Chargement** (Docker, avec la version de MariaDB donnée par `SELECT VERSION();`, par exemple `mariadb:10.5`) :
+**Chargement :** utiliser la version de MariaDB donnée par `SELECT VERSION();` (même comportement que la source). Sur un serveur MariaDB existant, créer la base, puis charger l'export avec `gunzip -c threatq_dump.sql.gz | mariadb -u <utilisateur> -p <base>`.
+
+**Exemple avec Docker** (par exemple `mariadb:10.5`) :
 
 ```bash
 # MariaDB, accessible depuis cette machine uniquement
@@ -116,11 +118,11 @@ docker run -d --name phpmyadmin --network tq -e PMA_HOST=mariadb -p 127.0.0.1:80
 ```
 
 - Charger l'export en ligne de commande, pas avec phpMyAdmin (taille limitée). Pour suivre la progression : `pv threatq_dump.sql.gz | gunzip | docker exec -i mariadb mariadb -uroot -p<mot de passe> <base>`.
-- Les ports sont limités à `127.0.0.1` : la copie contient les données du client.
-- Erreur `The user specified as a definer ('<utilisateur>'@'localhost') does not exist` : `docker exec -i mariadb mariadb -uroot -p<mot de passe> -e "CREATE USER IF NOT EXISTS '<utilisateur>'@'localhost'"`.
+- Quel que soit le serveur, la copie ne doit pas être accessible depuis le réseau : elle contient les données du client (dans l'exemple, les ports sont limités à `127.0.0.1`).
+- Erreur `The user specified as a definer ('<utilisateur>'@'localhost') does not exist` : créer cet utilisateur sur le serveur, `CREATE USER IF NOT EXISTS '<utilisateur>'@'localhost'` (avec Docker : `docker exec -i mariadb mariadb -uroot -p<mot de passe> -e "..."`).
 - Les données restent dans le volume `tq_mariadb` après `docker stop` / `docker start`.
 
-**Utilisation :** dans `config.py`, `DB` = `127.0.0.1`, port `3306`, utilisateur `root`. Étape 0 : `docker exec -it mariadb mariadb -uroot -p <base>`. Étape 9 : `FILES_DIR` = copie du dossier de stockage. À la fin : `docker rm -f phpmyadmin mariadb`, `docker volume rm tq_mariadb`, `docker network rm tq`, puis supprimer le fichier d'export.
+**Utilisation :** dans `config.py`, `DB` = les paramètres de connexion de la copie (exemple Docker : `127.0.0.1`, port `3306`, utilisateur `root`). Étape 0 : lancer les contrôles sur la copie (exemple Docker : `docker exec -it mariadb mariadb -uroot -p <base>`). Étape 9 : `FILES_DIR` = copie du dossier de stockage. À la fin de la migration, supprimer la copie et le fichier d'export (exemple Docker : `docker rm -f phpmyadmin mariadb`, `docker volume rm tq_mariadb`, `docker network rm tq`).
 
 ## Avant de commencer : l'instance OpenCTI
 
@@ -227,7 +229,7 @@ Résultat attendu : 10.5 ou plus (par exemple `10.5.19-MariaDB`), et `[1,2]`. Un
 
 ### 1. Accès à la base
 
-Renseigner le bloc `DB` de `config.py`, pour la base ThreatQ ou sa copie locale.
+Renseigner le bloc `DB` de `config.py` avec les paramètres de connexion de la base ThreatQ ou de sa copie.
 
 ### 2. Extraire les indicateurs non révoqués
 

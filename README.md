@@ -66,7 +66,7 @@ TQtoOCTI/
 
 ## Requirements
 
-**Extraction machine** (`TQtoJSON_*.py`): reaches the ThreatQ database, or a local copy (see [Optional: working without access to the ThreatQ database](#optional-working-without-access-to-the-threatq-database)).
+**Extraction machine** (`TQtoJSON_*.py`): reaches the ThreatQ database, or a copy of it (see [Optional: working without access to the ThreatQ database](#optional-working-without-access-to-the-threatq-database)).
 
 - Python 3.6 or later, and PyMySQL: `python3 -m pip install --user "PyMySQL==1.0.2"` (last version for Python 3.6; any recent version from Python 3.7).
   - Offline: `pip3 download "PyMySQL==1.0.2" --no-deps -d wheels` on another machine, copy the `.whl`, then `python3 -m pip install --user PyMySQL-1.0.2-py3-none-any.whl`.
@@ -84,7 +84,7 @@ TQtoOCTI/
 
 ## Optional: working without access to the ThreatQ database
 
-The ThreatQ administrator exports the database to an SQL file, loaded into a local MariaDB running in Docker. The extraction scripts then read this copy, the rest does not change.
+The ThreatQ administrator exports the database to an SQL file, which is loaded into any MariaDB server (10.5 or later) the extraction machine can reach: a local installation, a virtual machine, an existing database server... The extraction scripts then read this copy, the rest does not change. Docker is used below as an example, as one simple way to do it.
 
 **Export** (on the ThreatQ server; `mysqldump` if `mariadb-dump` does not exist):
 
@@ -94,7 +94,9 @@ mariadb-dump -u <user> -p --single-transaction <database> | gzip > threatq_dump.
 
 `--single-transaction` does not lock the tables: ThreatQ keeps running. Also ask for the database name, the result of `SELECT VERSION();` and, if the attachments are migrated (step 9), a copy of the attachment storage folder.
 
-**Load** (Docker, with the MariaDB version given by `SELECT VERSION();`, e.g. `mariadb:10.5`):
+**Load:** use the MariaDB version given by `SELECT VERSION();` (same behaviour as the source). On an existing MariaDB server, create the database, then load the export with `gunzip -c threatq_dump.sql.gz | mariadb -u <user> -p <database>`.
+
+**Example with Docker** (e.g. `mariadb:10.5`):
 
 ```bash
 # MariaDB, reachable from this machine only
@@ -114,11 +116,11 @@ docker run -d --name phpmyadmin --network tq -e PMA_HOST=mariadb -p 127.0.0.1:80
 ```
 
 - Load the export on the command line, not with phpMyAdmin (size limit). To see the progress: `pv threatq_dump.sql.gz | gunzip | docker exec -i mariadb mariadb -uroot -p<password> <database>`.
-- The ports are bound to `127.0.0.1`: the copy holds customer data.
-- Error `The user specified as a definer ('<user>'@'localhost') does not exist`: `docker exec -i mariadb mariadb -uroot -p<password> -e "CREATE USER IF NOT EXISTS '<user>'@'localhost'"`.
+- Whatever the server, keep the copy unreachable from the network: it holds customer data (in the example, the ports are bound to `127.0.0.1`).
+- Error `The user specified as a definer ('<user>'@'localhost') does not exist`: create this user on the server, `CREATE USER IF NOT EXISTS '<user>'@'localhost'` (with Docker: `docker exec -i mariadb mariadb -uroot -p<password> -e "..."`).
 - The data stays in the `tq_mariadb` volume after `docker stop` / `docker start`.
 
-**Use:** in `config.py`, `DB` = `127.0.0.1`, port `3306`, user `root`. Step 0: `docker exec -it mariadb mariadb -uroot -p <database>`. Step 9: `FILES_DIR` = copy of the storage folder. At the end: `docker rm -f phpmyadmin mariadb`, `docker volume rm tq_mariadb`, `docker network rm tq`, then delete the export file.
+**Use:** in `config.py`, `DB` = the connection settings of the copy (Docker example: `127.0.0.1`, port `3306`, user `root`). Step 0: run the checks on the copy (Docker example: `docker exec -it mariadb mariadb -uroot -p <database>`). Step 9: `FILES_DIR` = copy of the storage folder. At the end of the migration, delete the copy and the export file (Docker example: `docker rm -f phpmyadmin mariadb`, `docker volume rm tq_mariadb`, `docker network rm tq`).
 
 ## Before you start: the OpenCTI instance
 
@@ -225,7 +227,7 @@ Expected: 10.5 or later (e.g. `10.5.19-MariaDB`), and `[1,2]`. An error on the s
 
 ### 1. Database access
 
-Fill the `DB` block of `config.py`, for the ThreatQ database or its local copy.
+Fill the `DB` block of `config.py` with the connection settings of the ThreatQ database or of its copy.
 
 ### 2. Extract the non-revoked indicators
 
