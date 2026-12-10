@@ -35,7 +35,7 @@ English version: [README.md](README.md)
 | Malware | Malware (nom ThreatQ brut), `uses` vers l'attack pattern | idem |
 | Signatures (YARA) | Indicateurs YARA | idem |
 | Incidents | Incidents, `targets` vers l'organisation, `attributed-to` vers l'intrusion set | idem |
-| Vulnérabilités | CVE avec labels, références externes et TLP uniquement (jamais de description ni de CVSS) | idem |
+| Vulnérabilités | CVE avec labels, références externes URL et TLP uniquement (jamais de description ni de CVSS) | idem |
 | Events | Reports, avec leurs objets liés | idem |
 | Pièces jointes | Un report par fichier, le fichier attaché sous son nom d'origine | `TQtoJSON_Objects.py`, `JSONtoOCTI_Files.py` |
 | Campaigns, courses of action | Non migrés | |
@@ -43,8 +43,9 @@ English version: [README.md](README.md)
 Règles principales :
 
 - **Auteur :** la première source (la plus ancienne) de chaque indicateur, sinon `AUTHOR_NAME`. `AUTHOR_NAME` pour tous les autres objets, sauf les attack patterns (ils gardent l'auteur MITRE).
+- **Sources :** un label `Source: <nom>` par source ThreatQ. Indicateurs : les sources après la première (la première est l'auteur), sur l'indicateur et son observable. Autres objets et pièces jointes : toutes leurs sources, sauf une source nommée `AUTHOR_NAME` (déjà l'auteur). Pas de référence externe par source : une référence partagée par de nombreux objets ralentit l'ingestion. Tous les objets gardent leurs références externes URL (attribut `Reference`).
 - **TLP :** le TLP le plus restrictif des sources, sauf si l'objet a un attribut TLP (vulnérabilités : le plus restrictif des deux). `TLP:AMBER+STRICT` est géré.
-- **Labels :** les tags ThreatQ et les attributs listés dans `LABEL_ATTRIBUTES` (`préfixe:valeur`).
+- **Labels :** les tags ThreatQ, les attributs listés dans `LABEL_ATTRIBUTES` (`préfixe:valeur`) et les sources (`Source: <nom>`).
 - **Données telles quelles :** ni nettoyage ni normalisation, hors `ADVERSARY_RENAME` et `COUNTRY_RENAME`.
 
 ## Organisation du dépôt
@@ -194,7 +195,7 @@ Sans `config.py` dans son dossier, un script s'arrête avec `[STOP] config.py no
 Logique de migration, à modifier seulement pour adapter les scripts à une autre base ThreatQ :
 
 - `TQtoJSON_Objects.py` : `EXCLUDE` (types non exportés), `FILE_NAMES`.
-- `JSONtoOCTI_*.py` : `LABEL_ATTRIBUTES`, `PROGRESS_EVERY`.
+- `JSONtoOCTI_*.py` : `LABEL_ATTRIBUTES`, `SOURCE_LABEL` (label des sources, `"Source: {}"`), `PROGRESS_EVERY`.
 - `JSONtoOCTI_Indicators.py` : `STATUS_POLICY`, `import_tags`, réglages du score et de la confiance, `REPEAT_EXAMPLES`.
 - `JSONtoOCTI_Objects.py` : `MITRE_AUTHOR`, `AP_LOG_TOP`, `PYCTI_LOG_LEVEL` (`"info"` pour afficher les lignes de log de pycti).
 - `JSONtoOCTI_Files.py` : `REPORT_NAME_FIELD`, `TLP_OVERRIDE`, `CONTENT_TYPES`, `NO_TRIGGER_IMPORT`.
@@ -252,6 +253,7 @@ python3 JSONtoOCTI_Indicators.py --import   # import
 - Essai à blanc : aucune connexion à OpenCTI, le bilan donne `N bundles ready (not sent)`.
 - **Contrôle :** `N bundles sent. Objects sent by type ...` (un objet présent dans plusieurs bundles est compté dans chacun).
 - **Reprise :** `python3 JSONtoOCTI_Indicators.py --import --start-line N`, N = avant-dernier `Line N` affiché.
+- Les objets importés par une version précédente des scripts gardent leurs références externes par source (un nouvel import ne les retire pas) : tester sur une instance vide. C'est valable pour toutes les étapes d'ingestion.
 
 ### 4. Extraire les autres objets
 
@@ -295,6 +297,7 @@ Rien n'est envoyé, mais le script lit OpenCTI pour y chercher chaque attack pat
 **5b. Import :** `python3 JSONtoOCTI_Objects.py --import`. Le contrôle est refait avant tout envoi.
 
 - À cette étape, les reports ne sont reliés qu'aux indicateurs non révoqués (voir l'étape 8). Noter la ligne `N indicators linked to the reports, M found`.
+- Le bilan donne, par type, le nombre d'objets avec des labels `Source:` (par exemple `vulnerability with "Source:" labels: N`).
 - **Reprise :** `--import --only <type en cours> <types suivants> --start-line N`, N = avant-dernier `Line N` affiché (s'applique au premier type listé). Exemple : `--import --only vulnerabilities reports --start-line 12000`.
 
 ### 6. Extraire les indicateurs expirés

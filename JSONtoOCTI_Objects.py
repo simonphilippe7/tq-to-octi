@@ -166,6 +166,7 @@ ORDER = ["organizations", "intrusion_sets", "attack_patterns", "malwares", "yara
          "reports"]
 
 MAX_REFS = 20                # maximum number of "Reference" external references (URL) per object
+SOURCE_LABEL = "Source: {}"  # label of each ThreatQ source of an object (except a source named AUTHOR_NAME)
 DEFAULT_CONFIDENCE = 50
 EMPTY_REPORT_REF = True      # report without linked object: the author is its only object. False: not imported
 MAX_RETRIES = 8              # attempts per bundle on error (504, network drop...)
@@ -404,22 +405,30 @@ def indicator_pattern(row):
 
 
 def common(row):
-    """Common properties: author, dates, TLP, labels, external references, confidence, description."""
+    """Common properties: author, dates, TLP, labels (tags, attributes, sources), URL external references, confidence,
+    description."""
     src_marking = TLP.get(str(row.get("tlp") or "").strip().upper(), DEFAULT_TLP)
     marking = TLP.get(str(row.get("tlp_attribute") or "").strip().upper(), src_marking)
     created = to_utc(row["created_at"])
     modified = max(created, to_utc(row.get("updated_at") or row["created_at"]))
 
     labels = [str(t) for t in (row.get("tags") or []) if t]
-    external_references = []
+    # ThreatQ sources: labels "Source: <name>" (SOURCE_LABEL), except a source named AUTHOR_NAME (already the author).
+    # No external reference per source: a reference shared by many objects slows down the ingestion
+    source_labels = 0
     for s in row.get("sources") or []:
-        if not s.get("name"):
+        src = str(s.get("name") or "").strip()
+        if not src or src == author_name:
             continue
-        if s.get("value") is not None:
-            external_references.append(stix2.ExternalReference(source_name=s["name"], external_id=str(s["value"])))
-        else:
-            external_references.append(stix2.ExternalReference(source_name=s["name"]))
+        label = SOURCE_LABEL.format(src)
+        if label not in labels:
+            labels.append(label)
+            source_labels += 1
+    if source_labels:
+        stats[f"{row.get('tq_type') or 'objects'} with \"Source:\" labels"] += 1
 
+    # External references: "Reference" attribute only (URL specific to the object)
+    external_references = []
     ref_urls = set()
     for a in row.get("attributes") or []:
         name = a.get("name")

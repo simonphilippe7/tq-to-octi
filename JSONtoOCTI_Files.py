@@ -119,6 +119,7 @@ WAIT_REPORT = 300          # max seconds waiting for the report before attaching
 MAX_RETRIES = 8            # attempts per upload on error (504, network drop...)
 RETRY_WAIT = 30            # wait in seconds: 30, 60, 90... (capped at 300)
 MAX_REFS = 20              # maximum number of "Reference" external references (URL) per report
+SOURCE_LABEL = "Source: {}"  # label of each ThreatQ source of a file (except a source named AUTHOR_NAME)
 DEFAULT_CONFIDENCE = 50
 DATE_FMT = "%Y-%m-%dT%H:%M:%SZ"
 
@@ -279,7 +280,8 @@ def report_name(row):
     return ""
 
 def build_report(row, marking):
-    """Report of a file: author, dates, TLP, labels, external references, description, type of the file."""
+    """Report of a file: author, dates, TLP, labels (tags, attributes, sources), URL external references, description,
+    type of the file."""
     n = report_name(row)
     if not n:
         raise ValueError("no title and no name")
@@ -287,15 +289,22 @@ def build_report(row, marking):
     modified = max(created, to_utc(row.get("updated_at") or row["created_at"]))
 
     labels = [str(t) for t in (row.get("tags") or []) if t]
-    external_references = []
+    # ThreatQ sources: labels "Source: <name>" (SOURCE_LABEL), except a source named AUTHOR_NAME (already the author).
+    # No external reference per source: a reference shared by many objects slows down the ingestion
+    source_labels = 0
     for s in row.get("sources") or []:
-        if not s.get("name"):
+        src = str(s.get("name") or "").strip()
+        if not src or src == author_name:
             continue
-        if s.get("value") is not None:
-            external_references.append(stix2.ExternalReference(source_name=s["name"], external_id=str(s["value"])))
-        else:
-            external_references.append(stix2.ExternalReference(source_name=s["name"]))
+        label = SOURCE_LABEL.format(src)
+        if label not in labels:
+            labels.append(label)
+            source_labels += 1
+    if source_labels:
+        stats["files with \"Source:\" labels"] += 1
 
+    # External references: "Reference" attribute only (URL specific to the file)
+    external_references = []
     ref_urls = set()
     for a in row.get("attributes") or []:
         name = a.get("name")

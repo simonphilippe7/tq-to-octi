@@ -2,6 +2,8 @@
 # Ingests the ThreatQ indicators into OpenCTI, from JSON/<FILE_PREFIX>_indicators*.jsonl (TQtoJSON_Indicators.py).
 # 1 line = 1 indicator: indicator + observable (based-on), indicates -> malware / intrusion set,
 # IP located-at -> country. The Expired indicators (<FILE_PREFIX>_indicators_expired.jsonl) are imported as revoked.
+# ThreatQ sources: the first one is the author (created_by), the other ones become labels "Source: <name>"
+# (SOURCE_LABEL). No external reference per source: a reference shared by many objects slows down the ingestion.
 # Mode: DRY_RUN in config.py (True as delivered = dry run: objects built, nothing sent).
 # --import / --dry-run override it for one run.
 # Deterministic IDs: a rerun creates no duplicate.
@@ -137,6 +139,7 @@ SCORE_ZERO_IS_EMPTY = True # True: score 0 = no score sent, OpenCTI applies its 
                            # False: score 0 sent (risk of immediate revocation by the decay)
                            # The "Score" attribute (already on 0-100) takes precedence
 MAX_REFS = 20              # maximum number of "Reference" external references (URL) per indicator
+SOURCE_LABEL = "Source: {}"  # label of each ThreatQ source after the first one (the first one is the author)
 DEFAULT_CONFIDENCE = 50
 MAX_LINKED = 15            # maximum number of intrusion sets and malwares linked per indicator
 MAX_ADVERSARIES = 4        # beyond N intrusion sets on an indicator, no link to the intrusion sets
@@ -391,17 +394,22 @@ def process_line(data):
     ents.append(author)
     author_ids.add(author.id)
 
-    # External references = ThreatQ sources
-    external_references = []
+    # Other ThreatQ sources (the first one is the author): labels "Source: <name>" (SOURCE_LABEL), on the indicator
+    # and on the observable. No external reference per source
+    source_labels = 0
     for s in sources:
-        if not s.get("name"):
+        src = str(s.get("name") or "").strip()
+        if not src or src == line_author:
             continue
-        if s.get("value") is not None:
-            external_references.append(
-                stix2.ExternalReference(source_name=s["name"], external_id=str(s["value"]))
-            )
-        else:
-            external_references.append(stix2.ExternalReference(source_name=s["name"]))
+        label = SOURCE_LABEL.format(src)
+        if label not in tags:
+            tags.append(label)
+            source_labels += 1
+    if source_labels:
+        stats["indicators with \"Source:\" labels (sources after the first one)"] += 1
+
+    # External references: "Reference" attribute only (URL specific to the indicator)
+    external_references = []
 
     # ThreatQ attributes
     confidence = DEFAULT_CONFIDENCE

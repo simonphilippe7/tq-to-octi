@@ -33,7 +33,7 @@ French version: [README.fr.md](README.fr.md)
 | Malware | Malware (raw ThreatQ name), `uses` attack pattern | same |
 | Signatures (YARA) | YARA indicators | same |
 | Incidents | Incidents, `targets` organization, `attributed-to` intrusion set | same |
-| Vulnerabilities | CVE with labels, external references and TLP only (never description nor CVSS) | same |
+| Vulnerabilities | CVE with labels, URL external references and TLP only (never description nor CVSS) | same |
 | Events | Reports, with their linked objects | same |
 | Attachments | One report per file, the file attached under its original name | `TQtoJSON_Objects.py`, `JSONtoOCTI_Files.py` |
 | Campaigns, courses of action | Not migrated | |
@@ -41,8 +41,9 @@ French version: [README.fr.md](README.fr.md)
 Main rules:
 
 - **Author:** the first (oldest) source of each indicator, otherwise `AUTHOR_NAME`. `AUTHOR_NAME` for all the other objects, except the attack patterns (they keep the MITRE author).
+- **Sources:** one label `Source: <name>` per ThreatQ source. Indicators: the sources after the first one (the first one is the author), on the indicator and its observable. Other objects and attachments: all their sources, except a source named `AUTHOR_NAME` (already the author). No external reference per source: a reference shared by many objects slows down the ingestion. All the objects keep their URL external references (`Reference` attribute).
 - **TLP:** the most restrictive TLP of the sources, unless the object has a TLP attribute (vulnerabilities: the most restrictive of both). `TLP:AMBER+STRICT` is supported.
-- **Labels:** the ThreatQ tags and the attributes listed in `LABEL_ATTRIBUTES` (`prefix:value`).
+- **Labels:** the ThreatQ tags, the attributes listed in `LABEL_ATTRIBUTES` (`prefix:value`) and the sources (`Source: <name>`).
 - **Data as is:** no cleaning nor normalization, except `ADVERSARY_RENAME` and `COUNTRY_RENAME`.
 
 ## Repository layout
@@ -192,7 +193,7 @@ Without `config.py` in its folder, a script stops with `[STOP] config.py not fou
 Migration logic, only changed to adapt the scripts to another ThreatQ database:
 
 - `TQtoJSON_Objects.py`: `EXCLUDE` (types not exported), `FILE_NAMES`.
-- `JSONtoOCTI_*.py`: `LABEL_ATTRIBUTES`, `PROGRESS_EVERY`.
+- `JSONtoOCTI_*.py`: `LABEL_ATTRIBUTES`, `SOURCE_LABEL` (label of the sources, `"Source: {}"`), `PROGRESS_EVERY`.
 - `JSONtoOCTI_Indicators.py`: `STATUS_POLICY`, `import_tags`, score and confidence settings, `REPEAT_EXAMPLES`.
 - `JSONtoOCTI_Objects.py`: `MITRE_AUTHOR`, `AP_LOG_TOP`, `PYCTI_LOG_LEVEL` (`"info"` to display the pycti log lines).
 - `JSONtoOCTI_Files.py`: `REPORT_NAME_FIELD`, `TLP_OVERRIDE`, `CONTENT_TYPES`, `NO_TRIGGER_IMPORT`.
@@ -250,6 +251,7 @@ python3 JSONtoOCTI_Indicators.py --import   # import
 - Dry run: no connection to OpenCTI, the summary gives `N bundles ready (not sent)`.
 - **Check:** `N bundles sent. Objects sent by type ...` (an object present in several bundles is counted in each).
 - **Resume:** `python3 JSONtoOCTI_Indicators.py --import --start-line N`, N = second-to-last `Line N` displayed.
+- Objects imported by an earlier version of the scripts keep their external references per source (a new import does not remove them): test on an empty instance. This applies to every ingestion step.
 
 ### 4. Extract the other objects
 
@@ -293,6 +295,7 @@ Nothing is sent, but the script reads OpenCTI to look up each ThreatQ attack pat
 **5b. Import:** `python3 JSONtoOCTI_Objects.py --import`. The check runs again before anything is sent.
 
 - At this step, the reports only link the non-revoked indicators (see step 8). Note the line `N indicators linked to the reports, M found`.
+- The summary gives, per type, the number of objects with `Source:` labels (e.g. `vulnerability with "Source:" labels: N`).
 - **Resume:** `--import --only <type in progress> <following types> --start-line N`, N = second-to-last `Line N` displayed (applies to the first type listed). Example: `--import --only vulnerabilities reports --start-line 12000`.
 
 ### 6. Extract the expired indicators
